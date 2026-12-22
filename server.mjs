@@ -27,6 +27,12 @@ export function api(store,tokens){
       const tenant=auth.startsWith('Bearer ')&&tenants.get(hash(auth.slice(7)))
       if(!tenant) return send(401,{error:'unauthorized'})
       if(req.method==='GET'&&path==='/status') return send(200,store.status(tenant))
+      if(req.method==='GET'&&path==='/metrics'){
+        const stats=store.status(tenant)
+        res.writeHead(200,{'content-type':'text/plain; version=0.0.4','cache-control':'no-store'})
+        return res.end(Object.entries(stats).filter(([,v])=>typeof v==='number')
+          .map(([k,v])=>'bluff_'+k+' '+v+'\n').join(''))
+      }
       if(req.method!=='POST'||!['/v1/ingest/members','/v1/ingest/claims','/v1/lookup','/v1/search','/v1/priority'].includes(path))
         return send(404,{error:'unknown_route'})
       if(req.headers['content-type']?.split(';')[0]!=='application/json') return send(415,{error:'json_required'})
@@ -69,3 +75,4 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   server.listen(Number(process.env.PORT??8080),process.env.HOST??'127.0.0.1')
   for(const sig of ['SIGTERM','SIGINT']) process.once(sig,()=>server.close(()=>store.db.close()))
 }
+

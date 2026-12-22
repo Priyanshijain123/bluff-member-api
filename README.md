@@ -1,0 +1,60 @@
+# Bluff member API
+
+Single-process Node 24 service for synthetic member and claim exports. No third-party packages or real member data. See [scaling to five million records per tenant](ARCHITECTURE.md).
+
+## Run
+
+Use Node 24.24 or compatible 24.x with node:sqlite. In a POSIX shell:
+
+```sh
+node --test
+export API_KEY="$(node -p "require('node:crypto').randomBytes(32).toString('hex')")"
+export TENANT_KEYS="{\"demo\":\"$API_KEY\"}"
+node server.mjs &
+export API_URL=http://127.0.0.1:8080
+node load.mjs /path/to/exports
+curl "$API_URL/status" -H "Authorization: Bearer $API_KEY"
+curl "$API_URL/v1/search" -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' -d '{"limit":1}'
+```
+
+The loader posts three member pages and recent_claims.json, then repeats in reverse. Use only a trusted API_URL. Metadata is a dictionary, not a data page. Files stay outside source control.
+
+Alternatively, after setting TENANT_KEYS above, replace the server command with:
+
+```sh
+docker build -t bluff-api .
+docker run -d --name bluff -p 127.0.0.1:8080:8080 -e TENANT_KEYS -v bluff-data:/data bluff-api
+```
+
+Run one replica with a persistent writable volume at /data. Configure PORT, HOST, DB_PATH and AS_OF as needed. Set TENANT_KEYS through a secret manager to a JSON map of tenant names to unique random keys of at least 32 characters. Restart to rotate. Terminate HTTPS at a trusted gateway, rate-limit requests and disable capture of URLs, bodies and headers. Back up SQLite using an online backup with tested recovery. Never commit keys, exports or database files.
+
+## Contract
+
+GET /health and GET /ready are public. All other calls require Authorization: Bearer <key>. Each key selects one tenant and grants read and ingest permissions. Request fields cannot select a tenant. POST JSON only, no query strings. Keep identifiers in request bodies. Logs contain only time, event and HTTP status.
+
+| Route | Input and result |
+|---|---|
+| GET /status | Tenant counts, snapshot and last successful ingestion time, including replay |
+| GET /metrics | Tenant counts in Prometheus text format |
+| POST /v1/ingest/members | Original page with snapshot_date and data array of full member rows. Returns inserted and duplicates |
+| POST /v1/ingest/claims | Original data array with member_key, code, service_date, received_date |
+| POST /v1/lookup | {"id":"SYN-M-001"} accepts any source alias |
+| POST /v1/search | {"q":"Example","care_manager":"Example A"} optional substring on winning name, phone digits or alias and optional exact manager |
+| POST /v1/priority | {"care_manager":"Example A"} required, case insensitive. Only callable members with open gaps |
+
+Search and priority accept limit (1–100, default 50) and offset (default 0), returning total and data. Lookup and search expose can_contact and reasons. Use priority for phone outreach. IDs use the smallest source key and may change when linking another alias. Prior keys remain usable.
+
+Pages are limited to 1,000 rows and 2 MiB. Invalid required fields reject the whole page with 422 and zero-based row indexes where available. Correct and resubmit. Retry 503 with backoff. Full and incremental pages append complete versions. Missing rows never imply deletion. A tenant/kind/normalised-content digest enforces uniqueness inside a transaction. Replays change last_ingest only. Each tenant has a separate in-memory projection invalidated at commit.
+
+## Observed data and decisions
+
+* 115 distinct keys, three nickname pairs and four informational claims. Replay inserted zero. At 2026-12-11 there are 112 golden records, 31 phone holds and 81 actionable members.
+* Assume tenant-wide source key namespace and compatible practice schemas. Compare normalised last name, birth year and US phone with compatible sex and first name. Explicit aliases are Stan/Stanley, Walt/Walter and Pat/Patricia. Conflicting identities stay separate on hold. Changed identity blocks for a reused key require review.
+* No update timestamp in these pages. Use optional row event_at with timezone, else snapshot_date at midnight UTC. Never use arrival time or last_contact_at for record precedence. Latest complete open_gaps wins across COL-E, EED and BCS-E, including reopenings. Claims and reversals have no effect on gaps. Equal instants use ascending digest, including conflicting manager assignments. Hold tied gap conflicts and future events.
+* Twenty-four missing contacts and two future contacts. Normalise offsets to UTC and retain latest valid contact across linked versions. Flag suspect timestamps. Without valid history assign 365 days. Any opt-out or death holds forever. Disabled phone at winning time or latest wrong number also holds. No automatic override.
+* Low, Moderate, High and Very High weigh 1–4. Multiply by open gap count and elapsed UTC calendar days. Sort descending within appointment bands, then ID. Optional next_appointment_date from day 0 through 14 inclusive moves to the second band. No appointments supplied.
+* AS_OF defaults to 2026-12-11. Treat this as a fixed snapshot. Reimport originals into a fresh database to change it because suspect contacts are discarded during normalisation.
+
+## Cut list
+
+No live vendor polling, inferred claim closures, manual review console, personal email exports, automated deletions or multi-writer deployment. Before real data, add scoped user identity and access auditing, encrypted managed storage, approved retention, reviewed matching rules, stable master IDs, consent correction workflow, queue/DLQ and operational recovery exercises. Use synthetic data only.
