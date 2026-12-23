@@ -351,6 +351,109 @@ class MemberApiTest {
         }
     }
 
+    @Test void managerConflictIsReviewableAndResolvesOnlyWithNewerEvidence() throws Exception {
+        row.put("event_at","2026-12-10T12:00:00Z");
+        other.put("event_at","2026-12-10T07:00:00-05:00").put("care_manager","Example B");
+        store.ingest("a",page(other,row),false);
+        store.ingest("b",page(row,other),false);
+        for (String tenant:java.util.List.of("a","b")) {
+            var p=store.view(tenant).people().getFirst();
+            assertTrue(p.get("care_manager").isNull());
+            assertEquals(2,p.get("care_manager_candidates").size());
+            assertFalse(Store.eligible(p));
+            assertEquals(1,store.status(tenant).get("care_manager_conflicts").asInt());
+        }
+        var mvc=api();
+        for (String manager:java.util.List.of("Example A","Example B")) {
+            mvc.perform(post("/v1/priority").header("Authorization",TOKEN).contentType("application/json")
+                .content(JSON.createObjectNode().put("care_manager",manager).toString()))
+                .andExpect(jsonPath("$.total").value(0));
+        }
+        mvc.perform(post("/v1/search").header("Authorization",TOKEN).contentType("application/json")
+            .content("{\"care_manager_conflict\":true}")).andExpect(jsonPath("$.total").value(1));
+        store.ingest("a",page(row.deepCopy().put("event_at","2026-12-10T12:00:00.000000001Z")),false);
+        var resolved=store.view("a").people().getFirst();
+        assertEquals("Example A",resolved.get("care_manager").asText());
+        assertTrue(Store.eligible(resolved));
+        assertFalse(resolved.get("care_manager_conflict").asBoolean());
+    }
+
+    @Test void submillisecondEventsAndContactsOrderByInstant() throws Exception {
+        row.put("event_at","2026-12-11T00:00:00.000100Z")
+            .put("last_contact_at","2026-12-10T00:00:00.123Z").put("last_contact_outcome","wrong_number");
+        other.put("event_at","2026-12-10T19:00:00.000900-05:00").put("care_manager","Example B")
+            .put("last_contact_at","2026-12-10T00:00:00.123000001Z").put("last_contact_outcome","reached");
+        other.putArray("open_gaps");
+        store.ingest("a",page(other,row),false);
+        var p=store.view("a").people().getFirst();
+        assertEquals("2026-12-11T00:00:00.000900Z",p.get("event_at").asText());
+        assertEquals("reached",p.get("last_contact_outcome").asText());
+        assertTrue(p.get("open_gaps").isEmpty());
+        assertTrue(p.get("reasons").isEmpty());
+        assertEquals(1,store.ingest("a",page(other.put("event_at","2026-12-11T00:00:00.000900000Z")),false).duplicates());
+    }
+
+    @Test void mixedPrecisionAppointmentsAndManagerFormatting() throws Exception {
+        row.put("event_at","2026-12-10T12:00:00.111Z").put("next_appointment_date","2026-12-14");
+        other.put("event_at","2026-12-10T12:00:00.111000Z").put("care_manager"," example a ");
+        store.ingest("a",page(row,other),false);
+        assertTrue(Store.eligible(store.view("a").people().getFirst()));
+        store.ingest("a",page(other.put("event_at","2026-12-10T12:00:00.111000001Z")
+            .put("appointment_status","cancelled")),false);
+        assertFalse(store.view("a").people().getFirst().get("deprioritised").asBoolean());
+    }
+
+    @Test void auditIsTenantScopedAndReplaySafeAcrossRestart(@TempDir Path dir) throws Exception {
+        String file=dir.resolve("audit.sqlite").toString();
+        String id;
+        try (var s=new Store(file,DATE)) {
+            s.ingest("a",page(row),false);
+            id=s.view("a").people().getFirst().get("id").asText();
+            other.put("care_manager","Example B");
+            s.ingest("a",page(other),false);
+            s.ingest("a",page(row,other),false);
+            assertEquals(2,s.history("a",id,50,0).get("data").size());
+        }
+        try (var s=new Store(file,DATE)) {
+            var latest=s.history("a",id,1,0);
+            assertTrue(latest.get("has_more").asBoolean());
+            assertEquals("updated",latest.at("/data/0/action").asText());
+            assertEquals(2,latest.at("/data/0/decision/latest_assignments").size());
+            assertEquals("care_manager_conflict",latest.at("/data/0/decision/reasons/0").asText());
+            assertEquals(2,s.history("a",id,50,0).get("data").size());
+            assertTrue(s.history("b",id,50,0).get("data").isEmpty());
+        }
+    }
+
+    @Test void auditShowsSafetyHoldsWithoutContactDetails() throws Exception {
+        store.ingest("a",page(row),false);
+        var id=store.view("a").people().getFirst().get("id").asText();
+        var bad=row.deepCopy().put("deceased_date","bad");
+        store.ingest("a",page(bad),false);
+        store.ingest("a",page(bad),false);
+        var mvc=api();
+        String body=JSON.createObjectNode().put("id",id).toString();
+        mvc.perform(post("/v1/audit").contentType("application/json").content(body)).andExpect(status().isUnauthorized());
+        mvc.perform(post("/v1/audit").header("Authorization",TOKEN).contentType("application/json").content(body))
+            .andExpect(jsonPath("$.data.length()").value(2))
+            .andExpect(jsonPath("$.data[0].decision.reasons[0]").value("safety_review"))
+            .andExpect(jsonPath("$.data[0].decision.phone").doesNotExist());
+    }
+
+    @Test void auditWriteFailureRollsBackIngestAndCachedView(@TempDir Path dir) throws Exception {
+        String file=dir.resolve("fault.sqlite").toString();
+        try(var s=new Store(file,DATE);
+            var connection=java.sql.DriverManager.getConnection("jdbc:sqlite:"+file);
+            var sql=connection.createStatement()) {
+            s.ingest("a",page(row),false);
+            sql.execute("CREATE TRIGGER audit_error BEFORE INSERT ON merge_audit BEGIN SELECT RAISE(ABORT,'test'); END");
+            assertThrows(java.sql.SQLException.class,()->s.ingest("a",page(other),false));
+            assertEquals(1,s.view("a").events());
+            sql.execute("DROP TRIGGER audit_error");
+            assertEquals(1,s.ingest("a",page(other),false).inserted());
+        }
+    }
+
     @Test void restContract() throws Exception {
         MockMvc mvc=api();
         mvc.perform(get("/health")).andExpect(status().isOk());

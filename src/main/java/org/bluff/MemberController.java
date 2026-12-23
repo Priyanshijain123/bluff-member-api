@@ -64,6 +64,17 @@ public class MemberController {
         return p==null ? ResponseEntity.status(404).body(Map.of("error","missing")) : ResponseEntity.ok(p);
     }
 
+    @PostMapping(value="/v1/audit",consumes="application/json")
+    public Object history(@RequestAttribute String tenant,HttpServletRequest request) throws Exception {
+        var b=body(request);
+        String id=b.path("id").asText();
+        check(id.matches("SYN-G-[0-9a-f]{64}"));
+        for (String k:List.of("limit","offset")) check(!b.has(k)||b.get(k).isInt());
+        int limit=b.path("limit").asInt(50),offset=b.path("offset").asInt(0);
+        check(limit>=1 && limit<=100 && offset>=0);
+        return store.history(tenant,id,limit,offset);
+    }
+
     private static String filter(JsonNode b,String name) {
         check(!b.has(name) || b.get(name).isTextual());
         String value=b.path(name).asText("");
@@ -86,6 +97,7 @@ public class MemberController {
         boolean priority=mode.equals("priority");
         String manager=filter(b,"care_manager"),term=filter(b,"q");
         check(!priority || !manager.isEmpty());
+        check(!b.has("care_manager_conflict") || b.get("care_manager_conflict").isBoolean());
         for (String k:List.of("limit","offset")) check(!b.has(k)||b.get(k).isInt());
         int limit=b.path("limit").asInt(50),offset=b.path("offset").asInt(0);
         check(limit>=1 && limit<=100 && offset>=0);
@@ -93,7 +105,8 @@ public class MemberController {
         int total=0;
         for (var p:store.view(tenant).people()) {
             if (priority && !Store.eligible(p)) continue;
-            if (!manager.isEmpty() && !norm(p.get("care_manager").asText()).equals(manager)) continue;
+            if (b.has("care_manager_conflict") && !b.get("care_manager_conflict").equals(p.get("care_manager_conflict"))) continue;
+            if (!manager.isEmpty() && (!p.hasNonNull("care_manager") || !norm(p.get("care_manager").asText()).equals(manager))) continue;
             if (matches(p,term) && total++>=offset && result.size()<limit) result.add(p);
         }
         return Map.of("total",total,"data",result);

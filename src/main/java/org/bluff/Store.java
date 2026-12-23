@@ -10,6 +10,7 @@ import static org.bluff.Events.*;
 final class Store implements AutoCloseable {
     private final Connection db;
     private final LocalDate today;
+    private final MergeAudit audit;
     private final Map<String,View> cache = new HashMap<>();
     record View(List<ObjectNode> people, Map<String,ObjectNode> aliases, int events,
                 Map<Merge.Alias,ObjectNode> scoped, Set<String> ambiguous, int futureEvents, int futureOnlyKeys) {}
@@ -41,6 +42,21 @@ final class Store implements AutoCloseable {
             s.execute("CREATE TABLE IF NOT EXISTS imports(tenant TEXT PRIMARY KEY,last_ingest TEXT NOT NULL)");
         }
         migrateSources();
+        audit=new MergeAudit(db);
+        // Existing installations have event history, but no trustworthy past decision times.
+        db.setAutoCommit(false);
+        try (var s=db.createStatement()) {
+            var tenants=new ArrayList<String>();
+            try (var rs=s.executeQuery("SELECT DISTINCT tenant FROM events WHERE kind='member'")) {
+                while (rs.next()) tenants.add(rs.getString(1));
+            }
+            String now=Instant.now().toString();
+            for (var tenant:tenants) rebuild(tenant,now,true);
+            db.commit();
+        } catch (SQLException | RuntimeException ex) {
+            db.rollback();
+            throw ex;
+        } finally { db.setAutoCommit(true); }
     }
 
     // Unlabelled exports and pre-migration rows share the legacy Veridian namespace.
@@ -131,8 +147,9 @@ final class Store implements AutoCloseable {
                 stamp.setString(2,now);
                 stamp.executeUpdate();
             }
+            View next=!claims && (inserted>0 || !safety.isEmpty()) ? rebuild(tenant,now,false) : null;
             db.commit();
-            if (inserted>0 || !safety.isEmpty()) cache.remove(tenant);
+            if (next!=null) cache.put(tenant,next);
         } catch (SQLException | RuntimeException e) {
             db.rollback();
             throw e;
@@ -144,14 +161,26 @@ final class Store implements AutoCloseable {
         return new IngestResult(inserted,values.size()-inserted,invalid.size(),invalid,safety,unlinked);
     }
 
-    synchronized View view(String tenant) throws Exception {
+    synchronized ObjectNode history(String tenant,String id,int limit,int offset) throws Exception {
+        return audit.history(tenant,id,limit,offset);
+    }
+
+    synchronized View view(String tenant) throws SQLException {
         if (cache.containsKey(tenant)) return cache.get(tenant);
+        var v=rebuild(tenant,null,false);
+        cache.put(tenant,v);
+        return v;
+    }
+
+    private View rebuild(String tenant,String recordedAt,boolean baseline) throws SQLException {
         var events=new ArrayList<Merge.Event>();
         try (var s=db.prepareStatement("SELECT source_id,digest,payload FROM events WHERE tenant=? AND kind='member'")) {
             s.setString(1,tenant);
             try (var rs=s.executeQuery()) {
                 while (rs.next()) events.add(new Merge.Event(rs.getString(1),rs.getString(2),(ObjectNode)JSON.readTree(rs.getString(3))));
             }
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new SQLException("Unreadable event payload",e);
         }
         var projection=Merge.project(tenant,events,today);
         var people=projection.people();
@@ -187,7 +216,7 @@ final class Store implements AutoCloseable {
         }
         var view=new View(people,Map.copyOf(aliases),events.size(),Map.copyOf(scoped),Set.copyOf(ambiguous),
             projection.futureEvents(),projection.futureOnly().size());
-        cache.put(tenant,view);
+        if (recordedAt!=null) audit.record(tenant,projection,today,recordedAt,baseline);
         return view;
     }
 
@@ -196,6 +225,7 @@ final class Store implements AutoCloseable {
         var out=JSON.createObjectNode().put("as_of",today.toString()).put("member_events",v.events())
             .put("future_events",v.futureEvents()).put("future_only_keys",v.futureOnlyKeys())
             .put("source_keys",v.scoped().size()).put("golden",v.people().size())
+            .put("care_manager_conflicts",v.people().stream().filter(p -> p.get("care_manager_conflict").asBoolean()).count())
             .put("suppressed",v.people().stream().filter(p -> !p.get("can_contact").asBoolean()).count())
             .put("actionable",v.people().stream().filter(Store::eligible).count());
         try (var s=db.prepareStatement("SELECT count(*),sum(safety),sum(safety AND hold_key IS NULL) FROM quarantine WHERE tenant=?")) {

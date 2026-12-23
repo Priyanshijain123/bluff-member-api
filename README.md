@@ -45,6 +45,14 @@ GET /health and GET /ready are public. All other calls require Authorization: Be
 
 Search and priority accept limit (1–100, default 50) and offset (default 0), returning total and data. Lookup and search expose can_contact and reasons. Use priority for phone outreach.
 
+### Assignment review and merge history
+
+At the latest valid event time, distinct manager names after trimming and case normalisation result in a null care_manager, care_manager_candidates, and a care_manager_conflict hold. Neither manager receives the member in priority results. POST /v1/search with `{"care_manager_conflict":true}` to review. Resolve by ingesting a newer verified assignment. Existing consent restrictions remain effective. Status and metrics count care_manager_conflicts.
+
+POST /v1/audit with a golden ID in the JSON body, for example `{"id":"<golden ID>","limit":20,"offset":0}`. The authenticated tenant receives decision revisions newest first with has_more. The limit is 1–100. Each revision records the selected source and fingerprint, matching rule, latest manager evidence, aliases, safety evidence, holds and appointment prioritisation. Automatic decisions are written in the ingestion transaction. Unchanged replay creates no revisions. Retired IDs retain history. Existing records start with a baseline on upgrade, without inventing prior decisions. This is a tenant-level merge history. It does not identify individual operators or provide tamper-proof storage. Protect audit responses and the database as member data.
+
+Event and contact comparisons use UTC instants through nanosecond precision. Millisecond-aligned timestamps retain legacy fingerprints. For older databases with truncated sub-millisecond inputs, rebuild from original labelled exports to recover precision. The stored values cannot recover lost digits.
+
 ### Source identity and migration
 
 Send a distinct, stable `source_id` per key namespace on the page or each row of both member and claim feeds. For example, use `veridian` and `practice-17-ehr`. The alias `source` is accepted. Values are trimmed, lowercased and checked against `[a-z0-9][a-z0-9_.-]{0,63}`. Conflicting row and page labels quarantine that row. An invalid page label rejects the request. Unlabelled input defaults to Veridian for compatibility. Label all other feeds before loading them.
@@ -83,9 +91,9 @@ Each feed reports one next appointment per matched person. A missing or null nex
 
 ## Observed data and decisions
 
-* 115 distinct keys, three nickname pairs and four informational claims. Replay inserted zero. At 2026-12-11 there are 112 golden records, 31 phone holds and 81 actionable members.
+* 115 distinct keys, three nickname pairs and four informational claims. Replay inserted zero. At 2026-12-11 there are 112 golden records, 32 outreach holds and 80 actionable members. Two manager conflicts include one member already held for another reason.
 * Assume compatible practice schemas and unique keys within a single source and tenant. Compare normalised last name, birth year and US phone with compatible sex and first name. Explicit aliases are Stan/Stanley, Walt/Walter and Pat/Patricia. Conflicting identities stay separate on hold. Changed identity blocks for a reused key within one source require review.
-* No update timestamp in these pages. Use optional row event_at with timezone, else snapshot_date at midnight UTC. Never use arrival time or last_contact_at for record precedence. Latest complete open_gaps wins across COL-E, EED and BCS-E, including reopenings. Claims and reversals have no effect on gaps. Equal instants use ascending digest, including conflicting manager assignments. Hold tied gap conflicts and future events.
+* No update timestamp in these pages. Use optional row event_at with timezone, else snapshot_date at midnight UTC. Never use arrival time or last_contact_at for record precedence. Latest complete open_gaps wins across COL-E, EED and BCS-E, including reopenings. Claims and reversals have no effect on gaps. Equal instants use ascending digest for ordinary fields. Conflicting managers require review. Hold tied gap conflicts and future events.
 * Twenty-four missing contacts and two future contacts. Normalise offsets to UTC and retain latest valid contact across linked versions. Flag suspect timestamps. Without valid history assign 365 days. Any opt-out or death holds forever. Disabled phone at winning time or latest wrong number also holds. No automatic override.
 * Low, Moderate, High and Very High weigh 1–4. Multiply by open gap count and elapsed UTC calendar days. Sort descending within appointment bands, then ID. Optional next_appointment_date from day 0 through 14 inclusive moves to the second band. No appointments supplied.
 * AS_OF defaults to 2026-12-11. Treat this as a fixed snapshot. Reimport originals into a fresh database to change it because suspect contacts are discarded during normalisation.

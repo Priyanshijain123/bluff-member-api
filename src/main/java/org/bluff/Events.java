@@ -50,9 +50,12 @@ final class Events {
     }
 
     private static String instant(String value) {
-        return new DateTimeFormatterBuilder().appendInstant(3).toFormatter()
-                .format(OffsetDateTime.parse(value).toInstant());
+        Instant time=OffsetDateTime.parse(value).toInstant();
+        // Keep historical fingerprints for millisecond-aligned instants, including whole seconds.
+        return time.getNano()%1_000_000==0 ? MILLIS.format(time) : time.toString();
     }
+    private static final java.time.format.DateTimeFormatter MILLIS =
+        new DateTimeFormatterBuilder().appendInstant(3).toFormatter();
 
     // Insertion order is part of the existing event fingerprint contract.
     static ObjectNode parse(JsonNode r, String snapshot, LocalDate today, boolean claim) {
