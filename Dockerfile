@@ -1,9 +1,14 @@
-FROM node:24-bookworm-slim
+FROM maven:3.9-eclipse-temurin-21 AS build
+WORKDIR /build
+COPY pom.xml .
+COPY src src
+RUN mvn -B -ntp clean verify
+
+FROM eclipse-temurin:21-jre
 WORKDIR /app
-COPY *.mjs ./
-RUN mkdir /data && chown node:node /data
+RUN mkdir /data && chown 10001:10001 /data
+COPY --from=build /build/target/member-api-1.0.0.jar /app/api.jar
 ENV HOST=0.0.0.0 PORT=8080 DB_PATH=/data/members.sqlite
-USER node
+USER 10001:10001
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s CMD node -e "fetch('http://127.0.0.1:'+process.env.PORT+'/ready').then(r=>process.exit(r.ok?0:1))"
-CMD ["node","server.mjs"]
+ENTRYPOINT ["java","-jar","/app/api.jar"]

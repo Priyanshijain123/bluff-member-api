@@ -1,5 +1,5 @@
 *
-!server.mjs
-!merge.mjs
-!store.mjs
+!pom.xml
+!src/
+!src/**
 !Dockerfile

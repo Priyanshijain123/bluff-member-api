@@ -1,18 +1,19 @@
 # Bluff member API
 
-Single-process Node 24 service for synthetic member and claim exports. No third-party packages or real member data. See [scaling to five million records per tenant](ARCHITECTURE.md).
+Java 21 REST API built with Spring Boot, Spring MVC and SQLite JDBC. Use synthetic exports only. See [scaling to five million records per tenant](ARCHITECTURE.md).
 
 ## Run
 
-Use Node 24.24 or compatible 24.x with node:sqlite. In a POSIX shell:
+Use JDK 21 and Maven 3.9. In IntelliJ, open pom.xml as a Maven project, set the project SDK to 21 and run org.bluff.Application with TENANT_KEYS configured. Alternatively use a POSIX shell.
 
 ```sh
-node --test
-export API_KEY="$(node -p "require('node:crypto').randomBytes(32).toString('hex')")"
+mvn clean verify
+export API_KEY="$(openssl rand -hex 32)"
 export TENANT_KEYS="{\"demo\":\"$API_KEY\"}"
-node server.mjs &
+java -jar target/member-api-1.0.0.jar &
 export API_URL=http://127.0.0.1:8080
-node load.mjs /path/to/exports
+until curl -fsS "$API_URL/ready"; do sleep 1; done
+java Load.java /path/to/exports
 curl "$API_URL/status" -H "Authorization: Bearer $API_KEY"
 curl "$API_URL/v1/search" -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' -d '{"limit":1}'
 ```
@@ -30,7 +31,7 @@ Run one replica with a persistent writable volume at /data. Configure PORT, HOST
 
 ## Contract
 
-GET /health and GET /ready are public. All other calls require Authorization: Bearer <key>. Each key selects one tenant and grants read and ingest permissions. Request fields cannot select a tenant. POST JSON only, no query strings. Keep identifiers in request bodies. Logs contain only time, event and HTTP status.
+GET /health and GET /ready are public. All other calls require Authorization: Bearer <key>. Each key selects one tenant and grants read and ingest permissions. Request fields cannot select a tenant. POST JSON only, no query strings. Keep identifiers in request bodies. The access filter logs time, event and HTTP status only. Framework logging is disabled.
 
 | Route | Input and result |
 |---|---|
@@ -58,3 +59,4 @@ Pages are limited to 1,000 rows and 2 MiB. Invalid required fields reject the wh
 ## Cut list
 
 No live vendor polling, inferred claim closures, manual review console, personal email exports, automated deletions or multi-writer deployment. Before real data, add scoped user identity and access auditing, encrypted managed storage, approved retention, reviewed matching rules, stable master IDs, consent correction workflow, queue/DLQ and operational recovery exercises. Use synthetic data only.
+
