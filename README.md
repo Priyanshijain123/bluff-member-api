@@ -18,7 +18,7 @@ curl "$API_URL/status" -H "Authorization: Bearer $API_KEY"
 curl "$API_URL/v1/search" -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' -d '{"limit":1}'
 ```
 
-The loader posts three member pages and recent_claims.json, then repeats in reverse. Use only a trusted API_URL. Metadata is a dictionary, not a data page. Files stay outside source control.
+The loader posts members_page_N.json files and recent_claims.json if present. A single export file is also accepted. Use only a trusted API_URL. Metadata is a dictionary. Files stay outside source control. Add --replay to repeat in reverse order.
 
 Alternatively, after setting TENANT_KEYS above, replace the server command with:
 
@@ -36,6 +36,7 @@ GET /health and GET /ready are public. All other calls require Authorization: Be
 | Route | Input and result |
 |---|---|
 | GET /status | Tenant counts, snapshot and last successful ingestion time, including replay |
+| POST /v1/imports | Authenticated execution history, newest first. Send {} or use limit (1–100) and offset |
 | GET /metrics | Tenant counts in Prometheus text format |
 | POST /v1/ingest/members | Original page with snapshot_date and data array of full member rows. Returns inserted and duplicates |
 | POST /v1/ingest/claims | Original data array with member_key, code, service_date, received_date |
@@ -63,6 +64,24 @@ Use the returned `id` (SYN-G- prefix) alone for golden lookup. It is derived fro
 
 Back up SQLite before upgrading. Startup migrates old events and quarantine entries together under `veridian`, retaining their fingerprints. If a legacy database mixed sources, rebuild from labelled originals because the old schema did not retain their origin.
 
+### Incremental updates, retries and full refreshes
+
+The default is incremental. Each row is a complete version. Omissions have no effect. Use full mode only for an authoritative, complete roster within one source. A filtered worklist is not a full roster.
+
+```sh
+java Load.java /path/to/exports --replay
+java Load.java /path/to/full-roster --full roster-20261211
+curl "$API_URL/v1/imports" -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' -d '{"limit":20}'
+```
+
+The full loader adds X-Refresh-Id to member pages. Claims remain incremental. Alternatively send mode=full and import_id in each member page body without the header. Use a non-sensitive batch identifier of 1–80 letters, digits, underscores or hyphens, source_id (defaults to veridian), snapshot_date, page and total_pages (one-based). Use snapshot_at with offset for a more precise cutoff on the same UTC day. The default cutoff is midnight UTC. Empty full pages and snapshots beyond AS_OF are rejected.
+
+* Reuse the same ID and unchanged files after interruption. The database counts each page number once across restarts and accepts out-of-order delivery. Changing page contents, cutoff or page count under that ID returns 409 and rolls back that request.
+* Valid events and consent updates apply per accepted page. Only absence reconciliation waits until every page is present and clean. Pending means pages are missing. Blocked means a page contained invalid or future events. Correct and resubmit the whole roster under a new ID. No batch can overwrite a newer completed cutoff. A distinct batch at the same cutoff reports cutoff_conflict. Use a verified later cutoff to supersede it.
+* Missing source aliases are retained and flagged for review. A golden record with a missing alias is held out of priority until the alias returns in a later complete roster or has a valid update strictly after the cutoff. Other safety holds remain. The status and metrics field missing_from_refresh counts affected people.
+* Each page attempt reaching the store has a separate receipt. History records times, source (null for incremental pages without a page label), kind, mode, batch, page progress, state and counts. Committed receipts share the transaction with events, quarantine and audit. Failed attempts are recorded after rollback if SQLite is writable. Pre-validation HTTP errors and transport failures that never reach the store have no receipt. History starts at upgrade. Use the original export and the response indexes to correct rows.
+* Load.java retries transport failures and HTTP 408, 425, 429, 500, 502, 503 and 504 with exponential backoff and jitter, up to five attempts. It honours Retry-After seconds or HTTP dates up to 120 seconds. Longer waits, TLS handshake failures and exhausted retries stop the run. Resume with the same inputs. Direct HTTP clients must implement their own retries. Never put identifiers or credentials into import IDs or filenames.
+
 ### Partial ingestion and consent
 
 Pages are limited to 1,000 rows and 2 MiB. A malformed envelope or unreadable JSON cannot be processed. Within a valid page, the service validates each row independently. It commits valid events and rejection records in one transaction. A storage failure rolls back both. Retry 503 with backoff.
@@ -70,7 +89,7 @@ Pages are limited to 1,000 rows and 2 MiB. A malformed envelope or unreadable JS
 | HTTP | Meaning |
 |---|---|
 | 200 | No rejected rows |
-| 207 | Valid rows, including duplicates, were accepted alongside rejected rows |
+| 207 | Partial acceptance, blocked refresh or competing cutoff. Inspect state and rejection indexes |
 | 422 | No valid rows or invalid request. Rejected rows can still create safety holds |
 
 For a processed page, inserted + duplicates + rejected equals the input size. The indexes, safety_review and unlinked_safety arrays contain zero-based positions in the original page. Correct rejected rows and resubmit. Load.java continues through later pages on 207 and 422, then exits unsuccessfully to signal review.
@@ -79,7 +98,7 @@ Quarantine stores a tenant-scoped fingerprint, feed kind, first-seen time, safet
 
 If a rejected member row signals an opt-out, disabled phone, malformed explicit phone/opt-out flag or non-null death date, the exact source key and its linked aliases are withheld from priority results. The hold survives restarts and corrected replays. Clearing a hold requires manual review and an authorised database correction. There is no release endpoint. If the key is missing or invalid, no identity can be safely targeted. Investigate unlinked_safety immediately before outreach.
 
-Full and incremental pages append complete versions. Missing rows never imply deletion. A tenant/kind/normalised-content digest enforces uniqueness. Pages with at least one valid row update last_ingest even on replay. The tenant cache is invalidated after committed data or safety changes.
+Full and incremental pages append complete versions. Missing rows never imply deletion. Uniqueness uses tenant, source, kind and a normalised-content digest. Pages with at least one valid row update last_ingest even on replay. The tenant cache updates after commit.
 
 ### Future events and appointments
 

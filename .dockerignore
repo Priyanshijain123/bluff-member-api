@@ -1,5 +1,6 @@
 *
 !pom.xml
+!Load.java
 !src/
 !src/**
 !Dockerfile

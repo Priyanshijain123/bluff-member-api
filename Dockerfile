@@ -1,6 +1,6 @@
 FROM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /build
-COPY pom.xml .
+COPY pom.xml Load.java ./
 COPY src src
 RUN mvn -B -ntp clean verify
 
