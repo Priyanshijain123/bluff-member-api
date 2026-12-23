@@ -389,7 +389,7 @@ class MemberApiTest {
         assertEquals("2026-12-11T00:00:00.000900Z",p.get("event_at").asText());
         assertEquals("reached",p.get("last_contact_outcome").asText());
         assertTrue(p.get("open_gaps").isEmpty());
-        assertTrue(p.get("reasons").isEmpty());
+        assertEquals("wrong_number",p.at("/reasons/0").asText());
         assertEquals(1,store.ingest("a",page(other.put("event_at","2026-12-11T00:00:00.000900000Z")),false).duplicates());
     }
 
@@ -511,6 +511,161 @@ class MemberApiTest {
             .andExpect(jsonPath("$.data[0].inserted").value(1)).andExpect(jsonPath("$.has_more").value(true));
         assertEquals(1,store.imports("b",10,0).get("data").size());
         mvc.perform(post("/v1/imports").contentType("application/json").content("{}")).andExpect(status().isUnauthorized());
+    }
+
+    @Test void conflictingFullPageHoldsExistingAliasesEvenAfterRestart(@TempDir Path dir)throws Exception {
+        var path=dir.resolve("conflict.sqlite").toString();
+        try(var s=new Store(path,DATE)){
+            s.ingest("a",full("run",1,1,row,other),false);
+            assertTrue(Store.eligible(s.view("a").people().getFirst()));
+            ((ObjectNode)row.get("contact_prefs")).put("do_not_contact",true);
+            row.put("care_manager","Do not apply");
+            for(int i=0;i<2;i++)
+                assertThrows(ImportLedger.Conflict.class,()->s.ingest("a",full("run",1,1,row,other),false));
+            assertEquals(1,s.status("a").get("quarantined").asInt());
+            assertEquals(2,s.view("a").events());
+        }
+        try(var s=new Store(path,DATE)){
+            var p=s.view("a").aliases().get("SYN-M-002");
+            assertFalse(Store.eligible(p));
+            assertEquals("Example A",p.get("care_manager").asText());
+            assertTrue(p.get("safety_review").asBoolean());
+        }
+    }
+
+    @Test void incompleteAndBlockedPagesCannotRestoreMembershipOrChangeGaps(@TempDir Path dir)throws Exception {
+        String path=dir.resolve("staged.sqlite").toString();
+        other.put("phone","2025550112");
+        var update=row.deepCopy().put("care_manager","Unconfirmed");
+        try(var s=new Store(path,DATE)){
+            s.ingest("a",page(row).put("snapshot_date","2026-12-09"),false);
+            s.ingest("a",full("old",1,1,other).put("snapshot_date","2026-12-10"),false);
+            assertEquals("pending",s.ingest("a",full("new",1,2,update),false).state());
+            assertEquals(1,s.status("a").get("missing_from_refresh").asInt());
+        }
+        try(var s=new Store(path,DATE)){
+            assertEquals("blocked",s.ingest("a",full("new",2,2,JSON.createObjectNode()),false).state());
+            var p=s.view("a").aliases().get("SYN-M-001");
+            assertFalse(Store.eligible(p));
+            assertEquals("Example A",p.get("care_manager").asText());
+            // An independent incremental observation can confirm the same previously staged digest.
+            assertEquals(1,s.ingest("a",page(update),false).duplicates());
+            assertTrue(Store.eligible(s.view("a").aliases().get("SYN-M-001")));
+        }
+    }
+
+    @Test void repeatedOrOverlappingPagesNeverAdvanceHead()throws Exception {
+        other.put("phone","2025550112");
+        var third=row.deepCopy().put("member_key","SYN-M-003").put("phone","2025550113");
+        store.ingest("a",page(row),false);
+        for(String batch:java.util.List.of("duplicate","overlap")){
+            var first=full(batch,1,2,other,third);
+            assertEquals("pending",store.ingest("a",first,false).state());
+            assertEquals("pending",store.ingest("a",full(batch,1,2,third,other),false).state());
+            var second=full(batch,2,2,third,batch.equals("duplicate")?other:row);
+            assertEquals("duplicate_page",store.ingest("a",second,false).state());
+            assertEquals("duplicate_page",store.ingest("a",first,false).state());
+            assertEquals(1,store.view("a").people().size());
+            assertEquals(0,store.status("a").get("missing_from_refresh").asInt());
+        }
+        assertEquals("blocked",store.ingest("a",full("within",1,1,other,other),false).state());
+        assertEquals("complete",store.ingest("a",full("fixed",1,1,other,third),false).state());
+        assertEquals(3,store.view("a").people().size());
+        assertEquals(1,store.status("a").get("missing_from_refresh").asInt());
+    }
+
+    @Test void conflictingOutcomesAndVoicemailCannotClearWrongNumber()throws Exception {
+        row.put("last_contact_outcome","wrong_number");
+        other.put("last_contact_at","2026-11-30T19:00:00-05:00").put("last_contact_outcome","voicemail");
+        store.ingest("a",page(row,other),false);
+        store.ingest("b",page(other,row),false);
+        for(String tenant:java.util.List.of("a","b")){
+            var p=store.view(tenant).people().getFirst();
+            assertEquals("wrong_number",p.get("last_contact_outcome").asText());
+            assertFalse(Store.eligible(p));
+        }
+        other.put("last_contact_at","2026-12-05T12:00:00Z");
+        store.ingest("a",page(other),false);
+        assertFalse(Store.eligible(store.view("a").people().getFirst()));
+        store.ingest("a",page(other.put("phone_verified_at","2026-12-01T00:00:00Z")),false);
+        assertFalse(Store.eligible(store.view("a").people().getFirst()));
+        store.ingest("a",page(other.put("phone_verified_at","2026-12-06T00:00:00Z")),false);
+        assertTrue(Store.eligible(store.view("a").people().getFirst()));
+        ((ObjectNode)row.get("contact_prefs")).put("do_not_contact",true);
+        store.ingest("a",page(row),false);
+        assertFalse(Store.eligible(store.view("a").people().getFirst()));
+    }
+
+    @Test void replayUpgradesLegacyFutureContactWithoutAddingEvents(@TempDir Path dir)throws Exception {
+        String file=dir.resolve("legacy-phone.sqlite").toString();
+        row.put("last_contact_at","2026-12-12T01:00:00Z");
+        try(var s=new Store(file,DATE)){
+            s.ingest("a",page(row),false);
+            assertTrue(Store.eligible(s.view("a").people().getFirst()));
+            row.put("last_contact_outcome","wrong_number");
+            assertEquals(1,s.ingest("a",page(row),false).duplicates());
+            assertFalse(Store.eligible(s.view("a").people().getFirst()));
+        }
+        try(var s=new Store(file,DATE)){
+            assertEquals(1,s.view("a").events());
+            assertFalse(Store.eligible(s.view("a").people().getFirst()));
+        }
+    }
+
+    @Test void invalidAndFutureWrongNumbersRemainOnHold()throws Exception {
+        for(String time:java.util.List.of("bad","2026-12-11T23:00:00-06:00","")){
+            var r=row.deepCopy().put("last_contact_outcome","Wrong Number").put("last_contact_at",time);
+            if(time.isEmpty())r.remove("last_contact_at");
+            store.ingest("a",page(r),false);
+            var p=store.view("a").people().getFirst();
+            assertFalse(Store.eligible(p));
+            assertEquals(365,p.get("staleness_days").asInt());
+            assertTrue(p.get("last_contact_at").isNull());
+        }
+    }
+
+    @Test void placeholderPhonesNeverLinkAliasesOrEnterPriority()throws Exception {
+        for(String phone:java.util.List.of("0000000000","1111111111","1234567890","invalid2025550101","2222222222")){
+            store.ingest(phone,page(row.put("phone",phone),other.put("phone",phone)),false);
+            assertEquals(2,store.view(phone).people().size());
+            assertEquals(0,store.status(phone).get("actionable").asInt());
+        }
+        store.ingest("valid",page(row.put("phone","+1 (202) 555-0101"),other.put("phone","2025550101")),false);
+        assertEquals(1,store.status("valid").get("actionable").asInt());
+    }
+
+    @Test void snapshotInstantAndCompetingRefreshDoNotRewriteAcceptedWinner()throws Exception {
+        var first=full("original",1,1,row).put("snapshot_at","2026-12-11T10:00:00-05:00");
+        store.ingest("a",first,false);
+        var second=full("competing",1,1,other.put("care_manager","Other")).put("snapshot_at","2026-12-11T15:00:00Z");
+        assertEquals("cutoff_conflict",store.ingest("a",second,false).state());
+        var p=store.view("a").people().getFirst();
+        assertEquals("2026-12-11T15:00:00.000Z",p.get("event_at").asText());
+        assertEquals("Example A",p.get("care_manager").asText());
+        assertFalse(p.get("care_manager_conflict").asBoolean());
+    }
+
+    @Test void pendingAliasCannotLeakIntoLookupOrBypassConsent()throws Exception {
+        store.ingest("a",page(row),false);
+        ((ObjectNode)other.get("contact_prefs")).put("do_not_contact",true);
+        store.ingest("a",full("two",2,2,other).put("source_id","ehr"),false);
+        var view=store.view("a");
+        assertFalse(view.aliases().containsKey("SYN-M-002"));
+        assertFalse(Store.eligible(view.aliases().get("SYN-M-001")));
+        assertTrue(view.people().getFirst().at("/contact_prefs/do_not_contact").asBoolean());
+        assertEquals(1,view.scoped().size());
+        store.ingest("a",full("two",1,2,row).put("source_id","ehr"),false);
+        assertEquals(3,store.view("a").scoped().size());
+        assertFalse(Store.eligible(store.view("a").aliases().get("SYN-M-002")));
+    }
+
+    @Test void stagedSourceKeyCannotRouteToAnotherFeed()throws Exception {
+        store.ingest("a",page(row),false);
+        store.ingest("a",full("two",1,2,row.deepCopy().put("phone","2025550119"))
+            .put("source_id","ehr"),false);
+        assertTrue(store.view("a").ambiguous().contains("SYN-M-001"));
+        assertNull(store.view("a").aliases().get("SYN-M-001"));
+        assertNotNull(store.view("a").scoped().get(new Merge.Alias("veridian","SYN-M-001")));
     }
 
     @Test void restContract() throws Exception {
