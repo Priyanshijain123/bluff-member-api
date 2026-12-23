@@ -88,6 +88,14 @@ final class Events {
         check(r.has("deceased_date"));
         for (String f : List.of("deceased_date","next_appointment_date"))
             out.put(f,r.hasNonNull(f) ? LocalDate.parse(text(r,f)).toString() : null);
+        // Missing or null means no update. Only an explicit cancellation clears a booking.
+        if (r.hasNonNull("appointment_status")) {
+            switch (norm(text(r,"appointment_status"))) {
+                case "cancelled", "canceled" -> out.put("appointment_status","cancelled");
+                case "scheduled", "booked", "rescheduled" -> check(r.hasNonNull("next_appointment_date"));
+                default -> throw new IllegalArgumentException();
+            }
+        }
         String event = r.hasNonNull("event_at") ? instant(text(r,"event_at"))
                 : LocalDate.parse(snapshot) + "T00:00:00.000Z";
         out.put("event_at",event);

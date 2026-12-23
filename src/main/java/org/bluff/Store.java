@@ -12,7 +12,7 @@ final class Store implements AutoCloseable {
     private final LocalDate today;
     private final Map<String,View> cache = new HashMap<>();
     record View(List<ObjectNode> people, Map<String,ObjectNode> aliases, int events,
-                Map<Merge.Alias,ObjectNode> scoped, Set<String> ambiguous) {}
+                Map<Merge.Alias,ObjectNode> scoped, Set<String> ambiguous, int futureEvents, int futureOnlyKeys) {}
     private record Input(String source,String payload) {}
     record IngestResult(int inserted, int duplicates, int rejected, List<Integer> indexes,
                         List<Integer> safety_review, List<Integer> unlinked_safety) {}
@@ -153,7 +153,8 @@ final class Store implements AutoCloseable {
                 while (rs.next()) events.add(new Merge.Event(rs.getString(1),rs.getString(2),(ObjectNode)JSON.readTree(rs.getString(3))));
             }
         }
-        var people=Merge.project(tenant,events,today);
+        var projection=Merge.project(tenant,events,today);
+        var people=projection.people();
         var aliases=new HashMap<String,ObjectNode>();
         var scoped=new HashMap<Merge.Alias,ObjectNode>();
         var ambiguous=new HashSet<String>();
@@ -165,6 +166,10 @@ final class Store implements AutoCloseable {
                 var previous=aliases.putIfAbsent(key,p);
                 if (previous!=null && previous!=p) ambiguous.add(key);
             }
+        }
+        // Never route an excluded source key to a different feed's person by accident.
+        for (var alias:projection.futureOnly()) {
+            if (aliases.containsKey(alias.member_key())) ambiguous.add(alias.member_key());
         }
         ambiguous.forEach(aliases::remove);
         // Check all source aliases, including keys that first appeared in a rejected row.
@@ -180,7 +185,8 @@ final class Store implements AutoCloseable {
                 }
             }
         }
-        var view=new View(people,Map.copyOf(aliases),events.size(),Map.copyOf(scoped),Set.copyOf(ambiguous));
+        var view=new View(people,Map.copyOf(aliases),events.size(),Map.copyOf(scoped),Set.copyOf(ambiguous),
+            projection.futureEvents(),projection.futureOnly().size());
         cache.put(tenant,view);
         return view;
     }
@@ -188,6 +194,7 @@ final class Store implements AutoCloseable {
     synchronized ObjectNode status(String tenant) throws Exception {
         var v=view(tenant);
         var out=JSON.createObjectNode().put("as_of",today.toString()).put("member_events",v.events())
+            .put("future_events",v.futureEvents()).put("future_only_keys",v.futureOnlyKeys())
             .put("source_keys",v.scoped().size()).put("golden",v.people().size())
             .put("suppressed",v.people().stream().filter(p -> !p.get("can_contact").asBoolean()).count())
             .put("actionable",v.people().stream().filter(Store::eligible).count());

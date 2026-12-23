@@ -79,6 +79,92 @@ class MemberApiTest {
         assertEquals(60,store.view("b").people().getFirst().get("score").asInt());
     }
 
+    @Test void futureOnlyIsCountedButNeverPublished() throws Exception {
+        row.put("event_at","2026-12-11T19:00:00-05:00");
+        store.ingest("a",page(row),false);
+        assertEquals(1,store.ingest("a",page(row),false).duplicates());
+        var stats=store.status("a");
+        assertEquals(1,stats.get("future_events").asInt());
+        assertEquals(1,stats.get("future_only_keys").asInt());
+        assertEquals(0,stats.get("golden").asInt());
+        var mvc=api();
+        mvc.perform(post("/v1/lookup").header("Authorization",TOKEN).contentType("application/json")
+            .content("{\"id\":\"SYN-M-001\"}")).andExpect(status().isNotFound());
+        for (String path:java.util.List.of("/v1/search","/v1/priority"))
+            mvc.perform(post(path).header("Authorization",TOKEN).contentType("application/json")
+                .content("{\"care_manager\":\"Example A\"}")).andExpect(jsonPath("$.total").value(0));
+    }
+
+    @Test void futureUpdateCannotChangeIdentityGapsOrBookingButBlocksOutreach() throws Exception {
+        row.put("next_appointment_date","2026-12-15");
+        store.ingest("a",page(row),false);
+        var before=store.view("a").people().getFirst();
+        var suspect=row.deepCopy().put("event_at","2026-12-12T00:00:00Z").put("phone","2025550109")
+            .put("appointment_status","cancelled").put("care_manager","Other");
+        suspect.putArray("open_gaps");
+        ((ObjectNode)suspect.get("contact_prefs")).put("do_not_contact",true);
+        store.ingest("a",page(suspect),false);
+        var after=store.view("a").people().getFirst();
+        for (String field:java.util.List.of("id","phone","care_manager","open_gaps","next_appointment_date","event_at"))
+            assertEquals(before.get(field),after.get(field));
+        assertTrue(after.at("/contact_prefs/do_not_contact").asBoolean());
+        assertFalse(Store.eligible(after));
+        assertEquals(0,store.status("a").get("future_only_keys").asInt());
+    }
+
+    @Test void futureAliasDoesNotPublishOrLoseSafetyWhenValidDataArrivesLate() throws Exception {
+        other.put("deceased_date","2026-12-10");
+        store.ingest("a",page(other).put("snapshot_date","2026-12-12"),false);
+        assertTrue(store.view("a").people().isEmpty());
+        row.put("event_at","2026-12-11T18:59:59-05:00");
+        store.ingest("a",page(row),false);
+        var person=store.view("a").people().getFirst();
+        assertEquals(1,person.get("source_aliases").size());
+        assertFalse(store.view("a").aliases().containsKey("SYN-M-002"));
+        assertEquals("2026-12-10",person.get("deceased_date").asText());
+        assertFalse(Store.eligible(person));
+    }
+
+    @Test void missingOrNullBookingSurvivesOutOfOrderAndRestart(@TempDir Path dir) throws Exception {
+        var booked=row.deepCopy().put("event_at","2026-12-08T10:00:00Z").put("next_appointment_date","2026-12-15");
+        var empty=row.deepCopy().put("event_at","2026-12-10T10:00:00Z").putNull("next_appointment_date");
+        String file=dir.resolve("booking.sqlite").toString();
+        try(var s=new Store(file,DATE)) {
+            s.ingest("a",page(row,empty),false);
+            s.ingest("a",page(booked),false);
+            assertTrue(s.view("a").people().getFirst().get("deprioritised").asBoolean());
+        }
+        try(var s=new Store(file,DATE)) {
+            var p=s.view("a").people().getFirst();
+            assertEquals("2026-12-15",p.get("next_appointment_date").asText());
+            assertTrue(Store.eligible(p));
+        }
+    }
+
+    @Test void reschedulingAndCancellationUseEventTime() throws Exception {
+        var booked=row.deepCopy().put("event_at","2026-12-08T00:00:00Z").put("next_appointment_date","2026-12-15");
+        var moved=row.deepCopy().put("event_at","2026-12-09T00:00:00Z").put("appointment_status","rescheduled")
+            .put("next_appointment_date","2026-12-26");
+        store.ingest("a",page(moved,booked),false);
+        var p=store.view("a").people().getFirst();
+        assertEquals("2026-12-26",p.get("next_appointment_date").asText());
+        assertFalse(p.get("deprioritised").asBoolean());
+        var cancelled=row.deepCopy().put("event_at","2026-12-10T00:00:00Z").put("appointment_status","cancelled");
+        store.ingest("a",page(row,cancelled),false);
+        assertTrue(store.view("a").people().getFirst().get("next_appointment_date").isNull());
+    }
+
+    @Test void bookingTieAndIndependentSources() throws Exception {
+        var cancelled=row.deepCopy().put("appointment_status","canceled");
+        var booked=row.deepCopy().put("next_appointment_date","2026-12-11");
+        store.ingest("a",page(cancelled,booked),false);
+        assertTrue(store.view("a").people().getFirst().get("deprioritised").asBoolean());
+        store.ingest("b",page(booked).put("source_id","ehr").put("snapshot_date","2026-12-09"),false);
+        store.ingest("b",page(cancelled),false);
+        assertTrue(store.view("b").people().getFirst().get("deprioritised").asBoolean());
+        assertEquals(1,store.ingest("b",page(row.put("appointment_status","unknown")),false).rejected());
+    }
+
     @Test void futureContact() throws Exception {
         other.put("last_contact_at","2026-12-11T22:00:00-06:00");
         store.ingest("a",page(row,other),false);

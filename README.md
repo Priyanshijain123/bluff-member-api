@@ -73,6 +73,14 @@ If a rejected member row signals an opt-out, disabled phone, malformed explicit 
 
 Full and incremental pages append complete versions. Missing rows never imply deletion. A tenant/kind/normalised-content digest enforces uniqueness. Pages with at least one valid row update last_ingest even on replay. The tenant cache is invalidated after committed data or safety changes.
 
+### Future events and appointments
+
+The cutoff is the end of AS_OF in UTC. Later member events remain in the event history for review and replay. They cannot establish aliases, change the winning record or update appointments. A future-only identity is absent from lookup (404), search, priority and golden counts. Status and metrics report future_events (distinct later member events) and future_only_keys (source keys with no valid-time version). The latter are excluded from source_keys. These counters are separate from invalid-row quarantine.
+
+For a matching valid record, a future event still blocks outreach with reason future_event. Opt-outs and reported deaths carry through as safety restrictions. A future last_contact_at alone follows the separate contact warning rule below.
+
+Each feed reports one next appointment per matched person. A missing or null next_appointment_date leaves the prior booking intact. A new date replaces the prior date from that feed. To cancel, send `"appointment_status":"cancelled"` (or `"canceled"`) in a newer member event. Optional statuses scheduled, booked and rescheduled require a date. Supply event_at for changes within a day. At identical event times the earliest upcoming booking wins over cancellation. The service chooses the earliest upcoming date across feeds, so one feed cannot cancel another feed's appointment. Dates from AS_OF through AS_OF + 14 days inclusive move eligible members down the list without removing them.
+
 ## Observed data and decisions
 
 * 115 distinct keys, three nickname pairs and four informational claims. Replay inserted zero. At 2026-12-11 there are 112 golden records, 31 phone holds and 81 actionable members.

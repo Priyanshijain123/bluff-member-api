@@ -25,9 +25,20 @@ final class Merge {
         }
     }
 
-    static List<ObjectNode> project(String tenant, List<Event> events, LocalDate today) {
+    record Projection(List<ObjectNode> people, int futureEvents, Set<Alias> futureOnly) {}
+    private record Match(Block block, Identity identity) {}
+
+    static Projection project(String tenant, List<Event> history, LocalDate today) {
+        // Future events may impose safety holds, but cannot establish identity or supply clinical fields.
+        var partition=history.stream().collect(Collectors.partitioningBy(e -> day(e.time()).isAfter(today)));
+        var events=partition.get(false);
+        var future=partition.get(true);
+        var futureByKey=future.stream().collect(Collectors.groupingBy(Event::key));
+        var futureByMatch=future.stream().collect(Collectors.groupingBy(e -> new Match(e.block(),e.identity())));
         var conflicts = new HashSet<Alias>();
         var byKey = events.stream().collect(Collectors.groupingBy(Event::key));
+        var futureOnly=new HashSet<>(futureByKey.keySet());
+        futureOnly.removeAll(byKey.keySet());
         var blocks = events.stream().collect(Collectors.groupingBy(Event::block));
         byKey.forEach((key,rows) -> {
             if (rows.stream().map(Event::block).distinct().count()>1 ||
@@ -45,40 +56,49 @@ final class Merge {
             groups.computeIfAbsent(group,k -> new ArrayList<>()).add(e);
         }
         var result = new ArrayList<ObjectNode>();
-        groups.forEach((key,rows) -> result.add(golden(tenant,rows,today,key instanceof Alias)));
+        groups.forEach((key,rows) -> {
+            var holds=new HashSet<Event>();
+            rows.stream().map(Event::key).distinct().forEach(alias ->
+                holds.addAll(futureByKey.getOrDefault(alias,List.of())));
+            if (key instanceof Block block) {
+                var match=new Match(block,rows.getFirst().identity());
+                holds.addAll(futureByMatch.getOrDefault(match,List.of()));
+            }
+            result.add(golden(tenant,rows,today,key instanceof Alias,holds));
+        });
         result.sort(Comparator.comparing((ObjectNode p) -> p.get("deprioritised").asBoolean())
             .thenComparingLong(p -> -p.get("score").asLong()).thenComparing(p -> p.get("id").asText()));
-        return List.copyOf(result);
+        return new Projection(List.copyOf(result),future.size(),Set.copyOf(futureOnly));
     }
 
-    private static ObjectNode golden(String tenant, List<Event> rows, LocalDate today, boolean review) {
+    private static ObjectNode golden(String tenant, List<Event> rows, LocalDate today, boolean review, Set<Event> holds) {
         rows.sort(Comparator.comparing(Event::time).reversed().thenComparing(Event::digest).thenComparing(Event::source));
         var aliases = rows.stream().map(Event::key).distinct()
             .sorted(Comparator.comparing(Alias::source_id).thenComparing(Alias::member_key)).toList();
         var ids = aliases.stream().map(Alias::member_key).distinct().sorted().toList();
-        var valid = rows.stream().filter(e -> !day(e.time()).isAfter(today)).toList();
-        Event winner = valid.isEmpty() ? rows.getFirst() : valid.getFirst();
-        var tied = valid.stream().filter(e -> e.time().equals(winner.time())).toList();
-        Event contact = valid.stream().filter(e -> e.get("last_contact_at")!=null)
+        Event winner = rows.getFirst();
+        var tied = rows.stream().filter(e -> e.time().equals(winner.time())).toList();
+        Event contact = rows.stream().filter(e -> e.get("last_contact_at")!=null)
             .max(Comparator.comparing(e -> e.get("last_contact_at"))).orElse(null);
         String death = rows.stream().map(e -> e.get("deceased_date")).filter(Objects::nonNull)
-            .findFirst().orElse(null);
-        boolean dnc = rows.stream().anyMatch(e -> e.pref("do_not_contact"));
+            .findFirst().orElseGet(() -> holds.stream().map(e -> e.get("deceased_date"))
+                .filter(Objects::nonNull).min(String::compareTo).orElse(null));
+        boolean dnc = rows.stream().anyMatch(e -> e.pref("do_not_contact"))
+            || holds.stream().anyMatch(e -> e.pref("do_not_contact"));
         var reasons = new ArrayList<String>();
         if (dnc) reasons.add("opt_out");
         if (death!=null) reasons.add("deceased");
         if (review) reasons.add("identity_review");
-        if (valid.size()!=rows.size()) reasons.add("future_event");
+        if (!holds.isEmpty()) reasons.add("future_event");
         if (tied.stream().map(e -> e.data().get("open_gaps")).distinct().count()>1) reasons.add("gap_conflict");
         if (!winner.pref("phone") || tied.stream().anyMatch(e -> !e.pref("phone"))) reasons.add("phone_disabled");
         if (contact!=null && "wrong_number".equals(contact.get("last_contact_outcome"))) reasons.add("wrong_number");
 
-        LocalDate appointment = tied.stream().map(e -> e.get("next_appointment_date"))
-            .filter(Objects::nonNull).map(LocalDate::parse).filter(d -> !d.isBefore(today))
-            .min(LocalDate::compareTo).orElse(null);
+        LocalDate appointment = nextAppointment(rows,today);
         long days = contact==null ? 365 : ChronoUnit.DAYS.between(day(contact.get("last_contact_at")),today);
         ObjectNode p = winner.data().deepCopy();
         p.remove("issue");
+        p.remove("appointment_status");
         // A newly linked alias must not rename an otherwise unchanged identity.
         var identity=review ? List.of(tenant,"review",winner.key())
                             : List.of(tenant,"matched",winner.block(),winner.identity());
@@ -96,5 +116,22 @@ final class Merge {
         p.put("deprioritised",appointment!=null && !appointment.isAfter(today.plusDays(14)));
         p.put("staleness_days",days).put("score",days*RISK.get(winner.get("risk_level"))*p.get("open_gaps").size());
         return p;
+    }
+
+    // Rows are newest first. Each feed reports its own single next appointment.
+    // At equal times favour an active booking over a cancellation.
+    private static LocalDate nextAppointment(List<Event> rows, LocalDate today) {
+        var latest=new HashMap<String,String>();
+        LocalDate next=null;
+        for (Event e:rows) {
+            String date=e.get("next_appointment_date");
+            boolean cancelled="cancelled".equals(e.get("appointment_status"));
+            if (!cancelled && date==null) continue;
+            String time=latest.computeIfAbsent(e.source(),ignored -> e.time());
+            if (!time.equals(e.time()) || cancelled) continue;
+            LocalDate candidate=LocalDate.parse(date);
+            if (!candidate.isBefore(today) && (next==null || candidate.isBefore(next))) next=candidate;
+        }
+        return next;
     }
 }
