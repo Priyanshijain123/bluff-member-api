@@ -39,11 +39,21 @@ GET /health and GET /ready are public. All other calls require Authorization: Be
 | GET /metrics | Tenant counts in Prometheus text format |
 | POST /v1/ingest/members | Original page with snapshot_date and data array of full member rows. Returns inserted and duplicates |
 | POST /v1/ingest/claims | Original data array with member_key, code, service_date, received_date |
-| POST /v1/lookup | {"id":"SYN-M-001"} accepts any source alias |
+| POST /v1/lookup | {"id":"SYN-M-001","source_id":"ehr"} or {"id":"<golden ID>"} |
 | POST /v1/search | {"q":"Example","care_manager":"Example A"} optional substring on winning name, phone digits or alias and optional exact manager |
 | POST /v1/priority | {"care_manager":"Example A"} required, case insensitive. Only callable members with open gaps |
 
-Search and priority accept limit (1–100, default 50) and offset (default 0), returning total and data. Lookup and search expose can_contact and reasons. Use priority for phone outreach. IDs use the smallest source key and may change when linking another alias. Prior keys remain usable.
+Search and priority accept limit (1–100, default 50) and offset (default 0), returning total and data. Lookup and search expose can_contact and reasons. Use priority for phone outreach.
+
+### Source identity and migration
+
+Send a distinct, stable `source_id` per key namespace on the page or each row of both member and claim feeds. For example, use `veridian` and `practice-17-ehr`. The alias `source` is accepted. Values are trimmed, lowercased and checked against `[a-z0-9][a-z0-9_.-]{0,63}`. Conflicting row and page labels quarantine that row. An invalid page label rejects the request. Unlabelled input defaults to Veridian for compatibility. Label all other feeds before loading them.
+
+Identity uses tenant, source and member key. Reusing a key in another feed does not link people by itself. Compatible demographics can still link them. Event deduplication, claims and rejected safety holds also respect source. A hold follows verified matching aliases on the same golden record.
+
+Use the returned `id` (SYN-G- prefix) alone for golden lookup. It is derived from the tenant and normalised matching fields, or the qualified key for identities under review. Adding compatible aliases preserves the ID. A change in identity grouping or review status can change it. The winning row supplies `source_id` and `member_key`. Use `source_aliases` for all qualified keys. The legacy `aliases` array lists distinct raw keys. Bare member keys still work when they resolve to one person. Multiple people return HTTP 409 with `source_id_required`. Retry with the correct source or golden ID.
+
+Back up SQLite before upgrading. Startup migrates old events and quarantine entries together under `veridian`, retaining their fingerprints. If a legacy database mixed sources, rebuild from labelled originals because the old schema did not retain their origin.
 
 ### Partial ingestion and consent
 
@@ -66,7 +76,7 @@ Full and incremental pages append complete versions. Missing rows never imply de
 ## Observed data and decisions
 
 * 115 distinct keys, three nickname pairs and four informational claims. Replay inserted zero. At 2026-12-11 there are 112 golden records, 31 phone holds and 81 actionable members.
-* Assume tenant-wide source key namespace and compatible practice schemas. Compare normalised last name, birth year and US phone with compatible sex and first name. Explicit aliases are Stan/Stanley, Walt/Walter and Pat/Patricia. Conflicting identities stay separate on hold. Changed identity blocks for a reused key require review.
+* Assume compatible practice schemas and unique keys within a single source and tenant. Compare normalised last name, birth year and US phone with compatible sex and first name. Explicit aliases are Stan/Stanley, Walt/Walter and Pat/Patricia. Conflicting identities stay separate on hold. Changed identity blocks for a reused key within one source require review.
 * No update timestamp in these pages. Use optional row event_at with timezone, else snapshot_date at midnight UTC. Never use arrival time or last_contact_at for record precedence. Latest complete open_gaps wins across COL-E, EED and BCS-E, including reopenings. Claims and reversals have no effect on gaps. Equal instants use ascending digest, including conflicting manager assignments. Hold tied gap conflicts and future events.
 * Twenty-four missing contacts and two future contacts. Normalise offsets to UTC and retain latest valid contact across linked versions. Flag suspect timestamps. Without valid history assign 365 days. Any opt-out or death holds forever. Disabled phone at winning time or latest wrong number also holds. No automatic override.
 * Low, Moderate, High and Very High weigh 1–4. Multiply by open gap count and elapsed UTC calendar days. Sort descending within appointment bands, then ID. Optional next_appointment_date from day 0 through 14 inclusive moves to the second band. No appointments supplied.

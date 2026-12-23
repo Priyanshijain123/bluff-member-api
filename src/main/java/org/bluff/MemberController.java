@@ -54,7 +54,13 @@ public class MemberController {
 
     @PostMapping(value="/v1/lookup",consumes="application/json")
     public ResponseEntity<?> lookup(@RequestAttribute String tenant,HttpServletRequest request) throws Exception {
-        var p=store.view(tenant).aliases().get(body(request).path("id").asText());
+        var b=body(request);
+        String id=b.path("id").asText();
+        String source=source(b,null);
+        var view=store.view(tenant);
+        if (source==null && view.ambiguous().contains(id))
+            return ResponseEntity.status(409).body(Map.of("error","source_id_required"));
+        var p=source==null ? view.aliases().get(id) : view.scoped().get(new Merge.Alias(source,id));
         return p==null ? ResponseEntity.status(404).body(Map.of("error","missing")) : ResponseEntity.ok(p);
     }
 
@@ -68,7 +74,7 @@ public class MemberController {
     private static boolean matches(ObjectNode p,String term) {
         if (term.isEmpty()) return true;
         var s=new StringJoiner(" ");
-        for (String k:List.of("first_name","last_name","phone")) s.add(p.get(k).asText());
+        for (String k:List.of("first_name","last_name","phone","id")) s.add(p.get(k).asText());
         for (var id:p.get("aliases")) s.add(id.asText());
         return norm(s.toString()).contains(term);
     }

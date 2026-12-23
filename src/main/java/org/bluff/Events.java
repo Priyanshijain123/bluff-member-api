@@ -25,6 +25,20 @@ final class Events {
         return Normalizer.normalize(s.trim(), Normalizer.Form.NFC).toLowerCase(Locale.ROOT);
     }
 
+    static final String DEFAULT_SOURCE="veridian";
+
+    static String source(JsonNode input, String fallback) {
+        String result=null;
+        for (String field:List.of("source_id","source")) {
+            if (!input.has(field)) continue;
+            String value=norm(text(input,field));
+            check(value.matches("[a-z0-9][a-z0-9_.-]{0,63}"));
+            check(result==null || result.equals(value));
+            result=value;
+        }
+        return result==null ? fallback : result;
+    }
+
     static void check(boolean ok) {
         if (!ok) throw new IllegalArgumentException();
     }

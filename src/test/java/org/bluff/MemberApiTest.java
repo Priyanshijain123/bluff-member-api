@@ -45,7 +45,9 @@ class MemberApiTest {
         store.ingest("a",page(row),false);
         store.ingest("b",page(row,other),false);
         var p=store.view("a").people().getFirst();
-        assertEquals(p,store.view("b").people().getFirst());
+        var reverse=store.view("b").people().getFirst();
+        assertNotEquals(p.get("id"),reverse.get("id"));
+        assertEquals(p.deepCopy().without("id"),reverse.deepCopy().without("id"));
         assertEquals(2,p.get("aliases").size());
         assertTrue(p.get("open_gaps").isEmpty());
         assertEquals("[\"opt_out\",\"deceased\"]",p.get("reasons").toString());
@@ -56,7 +58,8 @@ class MemberApiTest {
         other.putArray("open_gaps");
         store.ingest("a",page(other,row),false);
         store.ingest("b",page(row,other),false);
-        assertEquals(store.view("a").people(),store.view("b").people());
+        assertEquals(store.view("a").people().getFirst().deepCopy().without("id"),
+            store.view("b").people().getFirst().deepCopy().without("id"));
         assertFalse(store.view("a").people().getFirst().get("can_contact").asBoolean());
     }
 
@@ -180,6 +183,88 @@ class MemberApiTest {
         }
     }
 
+    @Test void differentPeopleSharingAKeyNeedQualifiedLookup() throws Exception {
+        var ehr=row.deepCopy().put("source","EHR").put("last_name","Different").put("phone","2025550199");
+        ((ObjectNode)row.get("contact_prefs")).put("do_not_contact",true);
+        var mvc=api();
+        var input=page(row,ehr);
+        mvc.perform(post("/v1/ingest/members").header("Authorization",TOKEN).contentType("application/json")
+            .content(input.toString())).andExpect(jsonPath("$.inserted").value(2));
+        assertEquals(2,store.status("a").get("golden").asInt());
+        assertEquals(2,store.status("a").get("source_keys").asInt());
+        assertEquals(1,store.status("a").get("actionable").asInt());
+        assertEquals(2,store.ingest("a",page(ehr,row),false).duplicates());
+        mvc.perform(post("/v1/lookup").header("Authorization",TOKEN).contentType("application/json")
+            .content("{\"id\":\"SYN-M-001\"}")).andExpect(status().isConflict())
+            .andExpect(jsonPath("$.error").value("source_id_required"));
+        mvc.perform(post("/v1/lookup").header("Authorization",TOKEN).contentType("application/json")
+            .content("{\"id\":\"SYN-M-001\",\"source_id\":\"ehr\"}")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.last_name").value("Different")).andExpect(jsonPath("$.can_contact").value(true));
+        var ids=new java.util.HashSet<String>();
+        for (var person:store.view("a").people()) {
+            String id=person.get("id").asText();
+            assertTrue(ids.add(id));
+            mvc.perform(post("/v1/lookup").header("Authorization",TOKEN).contentType("application/json")
+                .content(JSON.createObjectNode().put("id",id).toString()))
+                .andExpect(jsonPath("$.source_id").value(person.get("source_id").asText()));
+        }
+    }
+
+    @Test void sameIdentityAcrossSourcesKeepsIdAndAllAliases() throws Exception {
+        store.ingest("a",page(other),false);
+        String id=store.view("a").people().getFirst().get("id").asText();
+        assertEquals(1,store.ingest("a",page(other).put("source_id","ehr"),false).inserted());
+        assertEquals(1,store.ingest("a",page(other).put("source_id","EHR"),false).duplicates());
+        ((ObjectNode)row.get("contact_prefs")).put("do_not_contact",true);
+        store.ingest("a",page(row).put("source_id","ehr"),false);
+        assertEquals(1,store.view("a").people().size());
+        var person=store.view("a").aliases().get(id);
+        assertEquals(3,person.get("source_aliases").size());
+        assertFalse(Store.eligible(person));
+        assertTrue(store.view("a").ambiguous().isEmpty());
+    }
+
+    @Test void rejectedSafetyAndClaimFingerprintsAreSourceScoped(@TempDir Path dir) throws Exception {
+        String file=dir.resolve("scoped.sqlite").toString();
+        var ehr=row.deepCopy().put("last_name","Other").put("phone","2025550199");
+        var invalid=row.deepCopy().put("deceased_date","invalid");
+        var claim=JSON.createObjectNode().put("member_key","SYN-M-001").put("code","AWV")
+            .put("service_date","2026-11-01").put("received_date","2026-11-02");
+        try(var s=new Store(file,DATE)) {
+            s.ingest("a",page(row),false);
+            s.ingest("a",page(ehr,invalid).put("source_id","ehr"),false);
+            s.ingest("a",page(claim),true);
+            s.ingest("a",page(claim).put("source_id","ehr"),true);
+        }
+        try(var s=new Store(file,DATE)) {
+            assertEquals(2,s.status("a").get("claims").asInt());
+            var scoped=s.view("a").scoped();
+            assertTrue(Store.eligible(scoped.get(new Merge.Alias("veridian","SYN-M-001"))));
+            assertFalse(Store.eligible(scoped.get(new Merge.Alias("ehr","SYN-M-001"))));
+            var bad=s.ingest("a",page(invalid.put("source_id","unknown")).put("source_id","ehr"),false);
+            assertEquals(1,bad.unlinked_safety().size());
+        }
+    }
+
+    @Test void legacyDatabaseMigratesWithoutLosingHoldsOrCountingReplay(@TempDir Path dir) throws Exception {
+        String file=dir.resolve("legacy.sqlite").toString();
+        try(var db=java.sql.DriverManager.getConnection("jdbc:sqlite:"+file); var sql=db.createStatement()) {
+            sql.execute("CREATE TABLE events(tenant TEXT,kind TEXT,digest TEXT,payload TEXT,PRIMARY KEY(tenant,kind,digest))");
+            sql.execute("CREATE TABLE quarantine(tenant TEXT,kind TEXT,digest TEXT,safety INTEGER,hold_key TEXT,first_seen TEXT,PRIMARY KEY(tenant,kind,digest))");
+            sql.execute("INSERT INTO quarantine VALUES('a','member','digest',1,'SYN-M-001','2026-12-11')");
+            try(var put=db.prepareStatement("INSERT INTO events VALUES('a','member',?,?)")) {
+                String data=Events.parse(row,DATE.toString(),DATE,false).toString();
+                put.setString(1,Events.hash(data));
+                put.setString(2,data);
+                put.executeUpdate();
+            }
+        }
+        try(var s=new Store(file,DATE)) {
+            assertEquals(1,s.ingest("a",page(row).put("source_id","veridian"),false).duplicates());
+            assertFalse(Store.eligible(s.view("a").aliases().get("SYN-M-001")));
+        }
+    }
+
     @Test void restContract() throws Exception {
         MockMvc mvc=api();
         mvc.perform(get("/health")).andExpect(status().isOk());
@@ -190,7 +275,7 @@ class MemberApiTest {
         mvc.perform(post("/v1/lookup").header("Authorization","Bearer "+"b".repeat(32)).contentType("application/json")
             .content("{\"id\":\"SYN-M-002\"}")).andExpect(status().isNotFound());
         mvc.perform(post("/v1/lookup").header("Authorization",TOKEN).contentType("application/json")
-            .content("{\"id\":\"SYN-M-002\"}")).andExpect(jsonPath("$.id").value("SYN-M-001"));
+            .content("{\"id\":\"SYN-M-002\"}")).andExpect(jsonPath("$.id").value(store.view("a").aliases().get("SYN-M-001").get("id").asText()));
         mvc.perform(post("/v1/priority").header("Authorization",TOKEN).contentType("application/json")
             .content("{}")).andExpect(status().is(422));
         mvc.perform(post("/v1/priority").header("Authorization",TOKEN).contentType("application/json")

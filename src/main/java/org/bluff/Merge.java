@@ -12,9 +12,10 @@ final class Merge {
     private static final Map<String,String> NAMES = Map.of("stan","stanley","pat","patricia","walt","walter");
     record Block(String surname, int year, String phone) {}
     record Identity(String first, String sex) {}
-    record Event(String digest, ObjectNode data) {
+    record Alias(String source_id, String member_key) {}
+    record Event(String source, String digest, ObjectNode data) {
         String get(String k) { return data.path(k).asText(null); }
-        String key() { return get("member_key"); }
+        Alias key() { return new Alias(source,get("member_key")); }
         String time() { return get("event_at"); }
         boolean pref(String k) { return data.path("contact_prefs").path(k).asBoolean(); }
         Block block() { return new Block(norm(get("last_name")),data.get("birth_year").asInt(),get("phone")); }
@@ -24,8 +25,8 @@ final class Merge {
         }
     }
 
-    static List<ObjectNode> project(List<Event> events, LocalDate today) {
-        var conflicts = new HashSet<String>();
+    static List<ObjectNode> project(String tenant, List<Event> events, LocalDate today) {
+        var conflicts = new HashSet<Alias>();
         var byKey = events.stream().collect(Collectors.groupingBy(Event::key));
         var blocks = events.stream().collect(Collectors.groupingBy(Event::block));
         byKey.forEach((key,rows) -> {
@@ -44,15 +45,17 @@ final class Merge {
             groups.computeIfAbsent(group,k -> new ArrayList<>()).add(e);
         }
         var result = new ArrayList<ObjectNode>();
-        groups.forEach((key,rows) -> result.add(golden(rows,today,key instanceof String)));
+        groups.forEach((key,rows) -> result.add(golden(tenant,rows,today,key instanceof Alias)));
         result.sort(Comparator.comparing((ObjectNode p) -> p.get("deprioritised").asBoolean())
             .thenComparingLong(p -> -p.get("score").asLong()).thenComparing(p -> p.get("id").asText()));
         return List.copyOf(result);
     }
 
-    private static ObjectNode golden(List<Event> rows, LocalDate today, boolean review) {
-        rows.sort(Comparator.comparing(Event::time).reversed().thenComparing(Event::digest));
-        var ids = rows.stream().map(Event::key).distinct().sorted().toList();
+    private static ObjectNode golden(String tenant, List<Event> rows, LocalDate today, boolean review) {
+        rows.sort(Comparator.comparing(Event::time).reversed().thenComparing(Event::digest).thenComparing(Event::source));
+        var aliases = rows.stream().map(Event::key).distinct()
+            .sorted(Comparator.comparing(Alias::source_id).thenComparing(Alias::member_key)).toList();
+        var ids = aliases.stream().map(Alias::member_key).distinct().sorted().toList();
         var valid = rows.stream().filter(e -> !day(e.time()).isAfter(today)).toList();
         Event winner = valid.isEmpty() ? rows.getFirst() : valid.getFirst();
         var tied = valid.stream().filter(e -> e.time().equals(winner.time())).toList();
@@ -76,9 +79,14 @@ final class Merge {
         long days = contact==null ? 365 : ChronoUnit.DAYS.between(day(contact.get("last_contact_at")),today);
         ObjectNode p = winner.data().deepCopy();
         p.remove("issue");
-        p.put("id",ids.getFirst()).put("deceased_date",death).put("can_contact",reasons.isEmpty());
+        // A newly linked alias must not rename an otherwise unchanged identity.
+        var identity=review ? List.of(tenant,"review",winner.key())
+                            : List.of(tenant,"matched",winner.block(),winner.identity());
+        String id="SYN-G-"+hash(JSON.valueToTree(identity).toString());
+        p.put("id",id).put("source_id",winner.source()).put("deceased_date",death).put("can_contact",reasons.isEmpty());
         ((ObjectNode)p.get("contact_prefs")).put("do_not_contact",dnc);
         p.set("aliases",JSON.valueToTree(ids));
+        p.set("source_aliases",JSON.valueToTree(aliases));
         p.set("reasons",JSON.valueToTree(reasons));
         p.set("warnings",JSON.valueToTree(rows.stream().map(e -> e.get("issue"))
             .filter(Objects::nonNull).distinct().sorted().toList()));

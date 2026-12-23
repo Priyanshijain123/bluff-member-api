@@ -11,13 +11,15 @@ final class Store implements AutoCloseable {
     private final Connection db;
     private final LocalDate today;
     private final Map<String,View> cache = new HashMap<>();
-    record View(List<ObjectNode> people, Map<String,ObjectNode> aliases, int events) {}
+    record View(List<ObjectNode> people, Map<String,ObjectNode> aliases, int events,
+                Map<Merge.Alias,ObjectNode> scoped, Set<String> ambiguous) {}
+    private record Input(String source,String payload) {}
     record IngestResult(int inserted, int duplicates, int rejected, List<Integer> indexes,
                         List<Integer> safety_review, List<Integer> unlinked_safety) {}
 
     // Keep the original payload in the source export, never in logs or error responses.
-    private record Rejection(String digest, boolean safety, String holdKey) {
-        static Rejection from(JsonNode row, boolean claims) {
+    private record Rejection(String source,String digest, boolean safety, String holdKey) {
+        static Rejection from(String source,JsonNode row, boolean claims) {
             var prefs=row.path("contact_prefs");
             var dnc=prefs.path("do_not_contact");
             var phone=prefs.path("phone");
@@ -25,8 +27,8 @@ final class Store implements AutoCloseable {
                 || (prefs.has("do_not_contact") && (!dnc.isBoolean() || dnc.asBoolean()))
                 || (prefs.has("phone") && (!phone.isBoolean() || !phone.asBoolean())));
             String key=row.path("member_key").asText();
-            return new Rejection(hash(row.toString()),safety,
-                safety && key.matches("SYN-M-[0-9]+") ? key : null);
+            return new Rejection(source,hash(row.toString()),safety,
+                safety && !source.isEmpty() && key.matches("SYN-M-[0-9]+") ? key : null);
         }
     }
 
@@ -36,16 +38,37 @@ final class Store implements AutoCloseable {
         try (Statement s=db.createStatement()) {
             s.execute("PRAGMA journal_mode=WAL");
             s.execute("PRAGMA busy_timeout=3000");
-            s.execute("CREATE TABLE IF NOT EXISTS events(tenant TEXT,kind TEXT,digest TEXT,payload TEXT NOT NULL,PRIMARY KEY(tenant,kind,digest)) WITHOUT ROWID");
             s.execute("CREATE TABLE IF NOT EXISTS imports(tenant TEXT PRIMARY KEY,last_ingest TEXT NOT NULL)");
-            s.execute("""
-                CREATE TABLE IF NOT EXISTS quarantine(
-                  tenant TEXT, kind TEXT, digest TEXT, safety INTEGER NOT NULL,
-                  hold_key TEXT, first_seen TEXT NOT NULL,
-                  PRIMARY KEY(tenant,kind,digest)
-                ) WITHOUT ROWID
-                """);
         }
+        migrateSources();
+    }
+
+    // Unlabelled exports and pre-migration rows share the legacy Veridian namespace.
+    private void migrateSources() throws SQLException {
+        db.setAutoCommit(false);
+        try (var s=db.createStatement()) {
+            for (String table:List.of("events","quarantine")) {
+                boolean legacy;
+                try (var rs=s.executeQuery("SELECT count(*),count(*) FILTER (WHERE name='source_id') FROM pragma_table_info('"+table+"')")) {
+                    rs.next();
+                    legacy=rs.getInt(1)>0 && rs.getInt(2)==0;
+                }
+                if (legacy) s.execute("ALTER TABLE "+table+" RENAME TO "+table+"_legacy");
+                String extra=table.equals("events") ? "payload TEXT NOT NULL"
+                    : "safety INTEGER NOT NULL,hold_key TEXT,first_seen TEXT NOT NULL";
+                s.execute("CREATE TABLE IF NOT EXISTS "+table+"(tenant TEXT,source_id TEXT,kind TEXT,digest TEXT,"
+                    +extra+",PRIMARY KEY(tenant,source_id,kind,digest)) WITHOUT ROWID");
+                if (legacy) {
+                    String cols=table.equals("events") ? "payload" : "safety,hold_key,first_seen";
+                    s.execute("INSERT INTO "+table+" SELECT tenant,'veridian',kind,digest,"+cols+" FROM "+table+"_legacy");
+                    s.execute("DROP TABLE "+table+"_legacy");
+                }
+            }
+            db.commit();
+        } catch (SQLException e) {
+            db.rollback();
+            throw e;
+        } finally { db.setAutoCommit(true); }
     }
 
     synchronized boolean ready() throws SQLException {
@@ -59,12 +82,17 @@ final class Store implements AutoCloseable {
         var rejected=new ArrayList<Rejection>();
         var safety=new ArrayList<Integer>();
         var unlinked=new ArrayList<Integer>();
-        var values=new ArrayList<String>();
+        var values=new ArrayList<Input>();
+        String pageSource=source(page,null);
         for (int i=0;i<data.size();i++) {
+            String sourceId="";
             try {
-                values.add(parse(data.get(i),page.path("snapshot_date").asText(),today,claims).toString());
+                String resolved=source(data.get(i),pageSource==null ? DEFAULT_SOURCE : pageSource);
+                check(pageSource==null || pageSource.equals(resolved));
+                sourceId=resolved;
+                values.add(new Input(sourceId,parse(data.get(i),page.path("snapshot_date").asText(),today,claims).toString()));
             } catch (IllegalArgumentException | DateTimeException e) {
-                var bad=Rejection.from(data.get(i),claims);
+                var bad=Rejection.from(sourceId,data.get(i),claims);
                 invalid.add(i);
                 rejected.add(bad);
                 if (bad.safety()) {
@@ -77,14 +105,15 @@ final class Store implements AutoCloseable {
         String now=Instant.now().toString();
         db.setAutoCommit(false);
         int inserted=0;
-        try (var put=db.prepareStatement("INSERT INTO events VALUES(?,?,?,?) ON CONFLICT DO NOTHING");
-             var quarantine=db.prepareStatement("INSERT INTO quarantine VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING");
+        try (var put=db.prepareStatement("INSERT INTO events(tenant,kind,digest,payload,source_id) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING");
+             var quarantine=db.prepareStatement("INSERT INTO quarantine(tenant,kind,digest,safety,hold_key,first_seen,source_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING");
              var stamp=db.prepareStatement("INSERT OR REPLACE INTO imports VALUES(?,?)")) {
             put.setString(1,tenant);
             put.setString(2,kind);
             for (var value:values) {
-                put.setString(3,hash(value));
-                put.setString(4,value);
+                put.setString(3,hash(value.payload()));
+                put.setString(4,value.payload());
+                put.setString(5,value.source());
                 inserted+=put.executeUpdate();
             }
             for (var bad:rejected) {
@@ -94,6 +123,7 @@ final class Store implements AutoCloseable {
                 quarantine.setBoolean(4,bad.safety());
                 quarantine.setString(5,bad.holdKey());
                 quarantine.setString(6,now);
+                quarantine.setString(7,bad.source());
                 quarantine.executeUpdate();
             }
             if (!values.isEmpty()) {
@@ -117,21 +147,32 @@ final class Store implements AutoCloseable {
     synchronized View view(String tenant) throws Exception {
         if (cache.containsKey(tenant)) return cache.get(tenant);
         var events=new ArrayList<Merge.Event>();
-        try (var s=db.prepareStatement("SELECT digest,payload FROM events WHERE tenant=? AND kind='member'")) {
+        try (var s=db.prepareStatement("SELECT source_id,digest,payload FROM events WHERE tenant=? AND kind='member'")) {
             s.setString(1,tenant);
             try (var rs=s.executeQuery()) {
-                while (rs.next()) events.add(new Merge.Event(rs.getString(1),(ObjectNode)JSON.readTree(rs.getString(2))));
+                while (rs.next()) events.add(new Merge.Event(rs.getString(1),rs.getString(2),(ObjectNode)JSON.readTree(rs.getString(3))));
             }
         }
-        var people=Merge.project(events,today);
+        var people=Merge.project(tenant,events,today);
         var aliases=new HashMap<String,ObjectNode>();
-        for (var p:people) for (var id:p.get("aliases")) aliases.put(id.asText(),p);
+        var scoped=new HashMap<Merge.Alias,ObjectNode>();
+        var ambiguous=new HashSet<String>();
+        for (var p:people) {
+            aliases.put(p.get("id").asText(),p);
+            for (var ref:p.get("source_aliases")) {
+                String key=ref.get("member_key").asText();
+                scoped.put(new Merge.Alias(ref.get("source_id").asText(),key),p);
+                var previous=aliases.putIfAbsent(key,p);
+                if (previous!=null && previous!=p) ambiguous.add(key);
+            }
+        }
+        ambiguous.forEach(aliases::remove);
         // Check all source aliases, including keys that first appeared in a rejected row.
-        try (var s=db.prepareStatement("SELECT DISTINCT hold_key FROM quarantine WHERE tenant=? AND hold_key IS NOT NULL")) {
+        try (var s=db.prepareStatement("SELECT DISTINCT source_id,hold_key FROM quarantine WHERE tenant=? AND hold_key IS NOT NULL")) {
             s.setString(1,tenant);
             try (var rs=s.executeQuery()) {
                 while (rs.next()) {
-                    var person=aliases.get(rs.getString(1));
+                    var person=scoped.get(new Merge.Alias(rs.getString(1),rs.getString(2)));
                     if (person!=null && !person.has("safety_review")) {
                         person.put("safety_review",true).put("can_contact",false);
                         person.withArray("reasons").add("safety_review");
@@ -139,7 +180,7 @@ final class Store implements AutoCloseable {
                 }
             }
         }
-        var view=new View(people,Map.copyOf(aliases),events.size());
+        var view=new View(people,Map.copyOf(aliases),events.size(),Map.copyOf(scoped),Set.copyOf(ambiguous));
         cache.put(tenant,view);
         return view;
     }
@@ -147,7 +188,7 @@ final class Store implements AutoCloseable {
     synchronized ObjectNode status(String tenant) throws Exception {
         var v=view(tenant);
         var out=JSON.createObjectNode().put("as_of",today.toString()).put("member_events",v.events())
-            .put("source_keys",v.aliases().size()).put("golden",v.people().size())
+            .put("source_keys",v.scoped().size()).put("golden",v.people().size())
             .put("suppressed",v.people().stream().filter(p -> !p.get("can_contact").asBoolean()).count())
             .put("actionable",v.people().stream().filter(Store::eligible).count());
         try (var s=db.prepareStatement("SELECT count(*),sum(safety),sum(safety AND hold_key IS NULL) FROM quarantine WHERE tenant=?")) {
