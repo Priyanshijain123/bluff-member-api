@@ -47,7 +47,9 @@ public class MemberController {
     @PostMapping(value="/v1/ingest/{kind:members|claims}",consumes="application/json")
     public Object ingest(@RequestAttribute String tenant,@PathVariable String kind,HttpServletRequest request)
             throws Exception {
-        return store.ingest(tenant,body(request),kind.equals("claims"));
+        var result=store.ingest(tenant,body(request),kind.equals("claims"));
+        int status=result.rejected()==0 ? 200 : (result.inserted()+result.duplicates()>0 ? 207 : 422);
+        return ResponseEntity.status(status).body(result);
     }
 
     @PostMapping(value="/v1/lookup",consumes="application/json")
@@ -93,8 +95,6 @@ public class MemberController {
 
     @ExceptionHandler(Exception.class)
     ResponseEntity<?> failure(Exception e) {
-        if (e instanceof Store.InvalidRows bad)
-            return ResponseEntity.status(422).body(Map.of("error","invalid_request","indexes",bad.indexes));
         if (e instanceof TooLarge) return ResponseEntity.status(413).body(Map.of("error","page_too_large"));
         if (e instanceof IllegalArgumentException) return ResponseEntity.status(422).body(Map.of("error","invalid_request"));
         return ResponseEntity.status(503).body(Map.of("error","unavailable"));

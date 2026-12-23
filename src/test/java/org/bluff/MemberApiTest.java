@@ -84,15 +84,18 @@ class MemberApiTest {
         assertEquals("future_contact",p.get("warnings").get(0).asText());
     }
 
-    @Test void atomicRejectionAndRestart(@TempDir Path dir) throws Exception {
+    @Test void partialIngestAndRestart(@TempDir Path dir) throws Exception {
         String file=dir.resolve("db.sqlite").toString();
         try(var s=new Store(file,DATE)) {
-            assertThrows(Store.InvalidRows.class,()->s.ingest("a",page(row,JSON.createObjectNode()),false));
-            assertEquals(0,s.view("a").events());
+            var result=s.ingest("a",page(row,JSON.createObjectNode()),false);
+            assertEquals(1,result.inserted());
+            assertEquals(1,result.rejected());
+            assertEquals(1,s.view("a").events());
             s.ingest("a",page(row,other),false);
         }
         try(var s=new Store(file,DATE)) {
-            assertEquals(0,s.ingest("a",page(other,row),false).get("inserted"));
+            assertEquals(0,s.ingest("a",page(other,row),false).inserted());
+            assertEquals(1,s.status("a").get("quarantined").asInt());
             assertEquals(1,s.view("a").people().size());
         }
     }
@@ -101,14 +104,84 @@ class MemberApiTest {
         var claim=JSON.createObjectNode().put("member_key","SYN-M-001").put("code","AWV")
             .put("service_date","2026-11-01").put("received_date","2026-11-02");
         store.ingest("a",page(row),false);
-        assertEquals(1,store.ingest("a",page(claim,claim),true).get("inserted"));
+        assertEquals(1,store.ingest("a",page(claim,claim),true).inserted());
         assertEquals(1,store.status("a").get("claims").asInt());
         assertEquals(1,store.view("a").people().getFirst().get("open_gaps").size());
     }
 
-    @Test void restContract() throws Exception {
+    private MockMvc api() throws Exception {
         String keys=JSON.createObjectNode().put("a","a".repeat(32)).put("b","b".repeat(32)).toString();
-        MockMvc mvc=MockMvcBuilders.standaloneSetup(new MemberController(store)).addFilters(new AccessFilter(keys)).build();
+        return MockMvcBuilders.standaloneSetup(new MemberController(store)).addFilters(new AccessFilter(keys)).build();
+    }
+
+    @Test void optOutAndDeathSurviveBadSiblingAndReplay() throws Exception {
+        var mvc=api();
+        other.put("phone","2025550123");
+        store.ingest("a",page(row,other),false);
+        assertEquals(2,store.status("a").get("actionable").asInt());
+        ((ObjectNode)row.get("contact_prefs")).put("do_not_contact",true);
+        other.put("deceased_date","2026-12-01");
+        var payload=page(row,JSON.createObjectNode().put("birth_year","bad"),other);
+        for (int pass=0;pass<2;pass++) {
+            mvc.perform(post("/v1/ingest/members").header("Authorization",TOKEN).contentType("application/json")
+                .content(payload.toString())).andExpect(status().is(207))
+                .andExpect(jsonPath("$.inserted").value(pass==0?2:0))
+                .andExpect(jsonPath("$.duplicates").value(pass==0?0:2))
+                .andExpect(jsonPath("$.rejected").value(1)).andExpect(jsonPath("$.indexes[0]").value(1));
+            mvc.perform(post("/v1/priority").header("Authorization",TOKEN).contentType("application/json")
+                .content("{\"care_manager\":\"Example A\"}")).andExpect(jsonPath("$.total").value(0));
+        }
+        assertEquals(1,store.status("a").get("quarantined").asInt());
+        assertTrue(store.view("a").aliases().get("SYN-M-001").at("/contact_prefs/do_not_contact").asBoolean());
+        assertEquals("2026-12-01",store.view("a").aliases().get("SYN-M-002").get("deceased_date").asText());
+    }
+
+    @Test void rejectedSafetyEventHoldsAliasesAcrossRestart(@TempDir Path dir) throws Exception {
+        String file=dir.resolve("safety.sqlite").toString();
+        var bad=other.deepCopy().put("birth_year",0);
+        ((ObjectNode)bad.get("contact_prefs")).put("do_not_contact",true);
+        try(var s=new Store(file,DATE)) {
+            s.ingest("a",page(row,other),false);
+            assertTrue(Store.eligible(s.view("a").people().getFirst()));
+            var result=s.ingest("a",page(bad),false);
+            assertEquals(1,result.safety_review().size());
+            assertFalse(Store.eligible(s.view("a").aliases().get("SYN-M-001")));
+        }
+        try(var s=new Store(file,DATE)) {
+            s.ingest("b",page(row,other),false);
+            assertTrue(Store.eligible(s.view("b").people().getFirst()));
+            assertFalse(Store.eligible(s.view("a").people().getFirst()));
+            assertEquals(0,s.status("b").get("quarantined").asInt());
+        }
+    }
+
+    @Test void rejectedDeathBeforeFirstValidMemberAndMissingKey() throws Exception {
+        var bad=row.deepCopy().put("deceased_date","invalid");
+        var unknown=bad.deepCopy().put("member_key","unknown");
+        api().perform(post("/v1/ingest/members").header("Authorization",TOKEN).contentType("application/json")
+            .content(page(bad,unknown).toString())).andExpect(status().is(422))
+            .andExpect(jsonPath("$.safety_review.length()").value(2))
+            .andExpect(jsonPath("$.unlinked_safety[0]").value(1));
+        assertTrue(store.status("a").get("last_ingest").isNull());
+        store.ingest("a",page(row),false);
+        assertFalse(Store.eligible(store.view("a").people().getFirst()));
+    }
+
+    @Test void quarantineWriteFailureRollsBackValidRows(@TempDir Path dir) throws Exception {
+        String file=dir.resolve("rollback.sqlite").toString();
+        try(var s=new Store(file,DATE);
+            var connection=java.sql.DriverManager.getConnection("jdbc:sqlite:"+file);
+            var sql=connection.createStatement()) {
+            sql.execute("CREATE TRIGGER reject_insert BEFORE INSERT ON quarantine BEGIN SELECT RAISE(ABORT,'test'); END");
+            assertThrows(java.sql.SQLException.class,()->s.ingest("a",page(row,JSON.createObjectNode()),false));
+            assertEquals(0,s.status("a").get("member_events").asInt());
+            assertTrue(s.status("a").get("last_ingest").isNull());
+            assertEquals(1,s.ingest("a",page(row),false).inserted());
+        }
+    }
+
+    @Test void restContract() throws Exception {
+        MockMvc mvc=api();
         mvc.perform(get("/health")).andExpect(status().isOk());
         mvc.perform(get("/ready")).andExpect(status().isOk());
         mvc.perform(get("/status")).andExpect(status().isUnauthorized());

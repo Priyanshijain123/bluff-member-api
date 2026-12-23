@@ -45,7 +45,23 @@ GET /health and GET /ready are public. All other calls require Authorization: Be
 
 Search and priority accept limit (1–100, default 50) and offset (default 0), returning total and data. Lookup and search expose can_contact and reasons. Use priority for phone outreach. IDs use the smallest source key and may change when linking another alias. Prior keys remain usable.
 
-Pages are limited to 1,000 rows and 2 MiB. Invalid required fields reject the whole page with 422 and zero-based row indexes where available. Correct and resubmit. Retry 503 with backoff. Full and incremental pages append complete versions. Missing rows never imply deletion. A tenant/kind/normalised-content digest enforces uniqueness inside a transaction. Replays change last_ingest only. Each tenant has a separate in-memory projection invalidated at commit.
+### Partial ingestion and consent
+
+Pages are limited to 1,000 rows and 2 MiB. A malformed envelope or unreadable JSON cannot be processed. Within a valid page, the service validates each row independently. It commits valid events and rejection records in one transaction. A storage failure rolls back both. Retry 503 with backoff.
+
+| HTTP | Meaning |
+|---|---|
+| 200 | No rejected rows |
+| 207 | Valid rows, including duplicates, were accepted alongside rejected rows |
+| 422 | No valid rows or invalid request. Rejected rows can still create safety holds |
+
+For a processed page, inserted + duplicates + rejected equals the input size. The indexes, safety_review and unlinked_safety arrays contain zero-based positions in the original page. Correct rejected rows and resubmit. Load.java continues through later pages on 207 and 422, then exits unsuccessfully to signal review.
+
+Quarantine stores a tenant-scoped fingerprint, feed kind, first-seen time, safety indicator and, for a safety hold, the source key. Keep the original export for correction. Replaying the same rejected row does not increase quarantine counts. Status and metrics report cumulative distinct quarantined rows, safety_review and unlinked_safety. Rejection log entries contain aggregate counts only.
+
+If a rejected member row signals an opt-out, disabled phone, malformed explicit phone/opt-out flag or non-null death date, the exact source key and its linked aliases are withheld from priority results. The hold survives restarts and corrected replays. Clearing a hold requires manual review and an authorised database correction. There is no release endpoint. If the key is missing or invalid, no identity can be safely targeted. Investigate unlinked_safety immediately before outreach.
+
+Full and incremental pages append complete versions. Missing rows never imply deletion. A tenant/kind/normalised-content digest enforces uniqueness. Pages with at least one valid row update last_ingest even on replay. The tenant cache is invalidated after committed data or safety changes.
 
 ## Observed data and decisions
 
