@@ -72,6 +72,7 @@ final class MergeAudit {
                 var d=projection.decisions().get(id);
                 d.put("as_of",today.toString()).put("can_contact",p.get("can_contact").asBoolean());
                 d.set("reasons",p.get("reasons"));
+                if(p.has("missing_aliases"))d.set("missing_aliases",p.get("missing_aliases"));
                 String value=d.toString(), old=previous.remove(id);
                 if (value.equals(old)) continue;
                 put.setString(2,id);

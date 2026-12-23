@@ -47,9 +47,25 @@ public class MemberController {
     @PostMapping(value="/v1/ingest/{kind:members|claims}",consumes="application/json")
     public Object ingest(@RequestAttribute String tenant,@PathVariable String kind,HttpServletRequest request)
             throws Exception {
-        var result=store.ingest(tenant,body(request),kind.equals("claims"));
+        var page=body(request);
+        String batch=request.getHeader("X-Refresh-Id");
+        if(batch!=null){
+            check(!page.has("mode") && !page.has("import_id"));
+            ((ObjectNode)page).put("mode","full").put("import_id",batch);
+        }
+        var result=store.ingest(tenant,page,kind.equals("claims"));
         int status=result.rejected()==0 ? 200 : (result.inserted()+result.duplicates()>0 ? 207 : 422);
-        return ResponseEntity.status(status).body(result);
+        if(status==200 && Set.of("blocked","cutoff_conflict").contains(result.state())) status=207;
+        return ResponseEntity.status(status).header("X-Import-State",result.state()).body(result);
+    }
+
+    @PostMapping(value="/v1/imports",consumes="application/json")
+    public Object imports(@RequestAttribute String tenant,HttpServletRequest request) throws Exception {
+        var b=body(request);
+        for(String key:List.of("limit","offset")) check(!b.has(key)||b.get(key).isInt());
+        int limit=b.path("limit").asInt(50),offset=b.path("offset").asInt(0);
+        check(limit>=1 && limit<=100 && offset>=0);
+        return store.imports(tenant,limit,offset);
     }
 
     @PostMapping(value="/v1/lookup",consumes="application/json")
@@ -114,6 +130,7 @@ public class MemberController {
 
     @ExceptionHandler(Exception.class)
     ResponseEntity<?> failure(Exception e) {
+        if (e instanceof ImportLedger.Conflict) return ResponseEntity.status(409).body(Map.of("error","refresh_page_conflict"));
         if (e instanceof TooLarge) return ResponseEntity.status(413).body(Map.of("error","page_too_large"));
         if (e instanceof IllegalArgumentException) return ResponseEntity.status(422).body(Map.of("error","invalid_request"));
         return ResponseEntity.status(503).body(Map.of("error","unavailable"));

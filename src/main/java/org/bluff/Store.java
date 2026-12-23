@@ -11,12 +11,14 @@ final class Store implements AutoCloseable {
     private final Connection db;
     private final LocalDate today;
     private final MergeAudit audit;
+    private final ImportLedger ledger;
     private final Map<String,View> cache = new HashMap<>();
     record View(List<ObjectNode> people, Map<String,ObjectNode> aliases, int events,
                 Map<Merge.Alias,ObjectNode> scoped, Set<String> ambiguous, int futureEvents, int futureOnlyKeys) {}
     private record Input(String source,String payload) {}
     record IngestResult(int inserted, int duplicates, int rejected, List<Integer> indexes,
-                        List<Integer> safety_review, List<Integer> unlinked_safety) {}
+                        List<Integer> safety_review, List<Integer> unlinked_safety,
+                        String receipt,String state,int pages_received) {}
 
     // Keep the original payload in the source export, never in logs or error responses.
     private record Rejection(String source,String digest, boolean safety, String holdKey) {
@@ -42,6 +44,7 @@ final class Store implements AutoCloseable {
             s.execute("CREATE TABLE IF NOT EXISTS imports(tenant TEXT PRIMARY KEY,last_ingest TEXT NOT NULL)");
         }
         migrateSources();
+        ledger=new ImportLedger(db);
         audit=new MergeAudit(db);
         // Existing installations have event history, but no trustworthy past decision times.
         db.setAutoCommit(false);
@@ -92,6 +95,29 @@ final class Store implements AutoCloseable {
     }
 
     synchronized IngestResult ingest(String tenant, JsonNode page, boolean claims) throws SQLException {
+        String receipt=UUID.randomUUID().toString(),started=Instant.now().toString();
+        ImportLedger.Page manifest=null;
+        try {
+            manifest=ImportLedger.Page.parse(page,claims,today);
+            return commitPage(tenant,page,claims,manifest,receipt,started);
+        } catch (SQLException | RuntimeException ex) {
+            String state=ex instanceof ImportLedger.Conflict?"conflict":
+                ex instanceof IllegalArgumentException?"invalid":"failed";
+            if(manifest==null)manifest=new ImportLedger.Page("unknown",null,"",null,0,0);
+            try {
+                ledger.log(tenant,receipt,started,claims,manifest,page.path("data").size(),0,0,0,
+                    new ImportLedger.Progress(0,state));
+            } catch(SQLException unavailable){ex.addSuppressed(unavailable);}
+            throw ex;
+        }
+    }
+
+    synchronized ObjectNode imports(String tenant,int limit,int offset) throws SQLException {
+        return ledger.list(tenant,limit,offset);
+    }
+
+    private IngestResult commitPage(String tenant,JsonNode page,boolean claims,ImportLedger.Page manifest,
+                                    String receipt,String started) throws SQLException {
         var data=page.path("data");
         check(data.isArray() && data.size()<=1000);
         var invalid=new ArrayList<Integer>();
@@ -99,18 +125,29 @@ final class Store implements AutoCloseable {
         var safety=new ArrayList<Integer>();
         var unlinked=new ArrayList<Integer>();
         var values=new ArrayList<Input>();
-        String pageSource=source(page,null);
+        var fingerprints=new ArrayList<String>();
+        var keys=new TreeSet<String>();
+        boolean suspect=false;
+        String pageSource=manifest.source();
         for (int i=0;i<data.size();i++) {
             String sourceId="";
             try {
                 String resolved=source(data.get(i),pageSource==null ? DEFAULT_SOURCE : pageSource);
                 check(pageSource==null || pageSource.equals(resolved));
                 sourceId=resolved;
-                values.add(new Input(sourceId,parse(data.get(i),page.path("snapshot_date").asText(),today,claims).toString()));
+                var parsed=parse(data.get(i),page.path("snapshot_date").asText(),today,claims);
+                String payload=parsed.toString();
+                values.add(new Input(sourceId,payload));
+                if(manifest.full()){
+                    fingerprints.add(hash("valid:"+payload));
+                    keys.add(parsed.get("member_key").asText());
+                    if(day(parsed.get("event_at").asText()).isAfter(today)) suspect=true;
+                }
             } catch (IllegalArgumentException | DateTimeException e) {
                 var bad=Rejection.from(sourceId,data.get(i),claims);
                 invalid.add(i);
                 rejected.add(bad);
+                if(manifest.full()) fingerprints.add(hash("invalid:"+bad.digest()));
                 if (bad.safety()) {
                     safety.add(i);
                     if (bad.holdKey()==null) unlinked.add(i);
@@ -121,6 +158,7 @@ final class Store implements AutoCloseable {
         String now=Instant.now().toString();
         db.setAutoCommit(false);
         int inserted=0;
+        ImportLedger.Progress progress;
         try (var put=db.prepareStatement("INSERT INTO events(tenant,kind,digest,payload,source_id) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING");
              var quarantine=db.prepareStatement("INSERT INTO quarantine(tenant,kind,digest,safety,hold_key,first_seen,source_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING");
              var stamp=db.prepareStatement("INSERT OR REPLACE INTO imports VALUES(?,?)")) {
@@ -147,7 +185,11 @@ final class Store implements AutoCloseable {
                 stamp.setString(2,now);
                 stamp.executeUpdate();
             }
-            View next=!claims && (inserted>0 || !safety.isEmpty()) ? rebuild(tenant,now,false) : null;
+            progress=ledger.accept(tenant,manifest,fingerprints,keys,suspect || !invalid.isEmpty());
+            ledger.log(tenant,receipt,started,claims,manifest,data.size(),inserted,values.size()-inserted,
+                invalid.size(),progress);
+            View next=!claims && (inserted>0 || !safety.isEmpty() || progress.state().equals("complete"))
+                ? rebuild(tenant,now,false) : null;
             db.commit();
             if (next!=null) cache.put(tenant,next);
         } catch (SQLException | RuntimeException e) {
@@ -158,7 +200,8 @@ final class Store implements AutoCloseable {
             System.out.printf("{\"event\":\"ingest_rejections\",\"rejected\":%d,\"safety_review\":%d,\"unlinked_safety\":%d}%n",
                 invalid.size(),safety.size(),unlinked.size());
         }
-        return new IngestResult(inserted,values.size()-inserted,invalid.size(),invalid,safety,unlinked);
+        return new IngestResult(inserted,values.size()-inserted,invalid.size(),invalid,safety,unlinked,
+            receipt,progress.state(),progress.pages());
     }
 
     synchronized ObjectNode history(String tenant,String id,int limit,int offset) throws Exception {
@@ -214,6 +257,7 @@ final class Store implements AutoCloseable {
                 }
             }
         }
+        ledger.reconcile(tenant,events,scoped,today);
         var view=new View(people,Map.copyOf(aliases),events.size(),Map.copyOf(scoped),Set.copyOf(ambiguous),
             projection.futureEvents(),projection.futureOnly().size());
         if (recordedAt!=null) audit.record(tenant,projection,today,recordedAt,baseline);
@@ -224,6 +268,7 @@ final class Store implements AutoCloseable {
         var v=view(tenant);
         var out=JSON.createObjectNode().put("as_of",today.toString()).put("member_events",v.events())
             .put("future_events",v.futureEvents()).put("future_only_keys",v.futureOnlyKeys())
+            .put("missing_from_refresh",v.people().stream().filter(p->p.has("missing_from_refresh")).count())
             .put("source_keys",v.scoped().size()).put("golden",v.people().size())
             .put("care_manager_conflicts",v.people().stream().filter(p -> p.get("care_manager_conflict").asBoolean()).count())
             .put("suppressed",v.people().stream().filter(p -> !p.get("can_contact").asBoolean()).count())

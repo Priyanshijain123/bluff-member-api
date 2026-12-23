@@ -454,6 +454,65 @@ class MemberApiTest {
         }
     }
 
+    ObjectNode full(String batch,int number,int total,ObjectNode... rows){
+        return page(rows).put("mode","full").put("import_id",batch).put("page",number).put("total_pages",total);
+    }
+
+    @Test void interruptedRefreshResumesAcrossRestartAndReplay(@TempDir Path dir)throws Exception {
+        String file=dir.resolve("refresh.sqlite").toString();
+        var second=other.deepCopy().put("phone","2025550199");
+        var third=row.deepCopy().put("phone","2025550111").put("member_key","SYN-M-003");
+        var last=full("batch",2,2,third);
+        try(var s=new Store(file,DATE)){
+            s.ingest("a",page(row,second,third).put("snapshot_date","2026-12-09"),false);
+            assertEquals("pending",s.ingest("a",last,false).state());
+            assertEquals(1,s.ingest("a",last,false).pages_received());
+            assertEquals(0,s.status("a").get("missing_from_refresh").asInt());
+        }
+        try(var s=new Store(file,DATE)){
+            assertEquals("complete",s.ingest("a",full("batch",1,2,row),false).state());
+            assertEquals(1,s.status("a").get("missing_from_refresh").asInt());
+            assertFalse(Store.eligible(s.view("a").aliases().get("SYN-M-002")));
+            assertEquals(0,s.ingest("a",last,false).inserted());
+            assertEquals("superseded",s.ingest("a",full("older",1,1,second).put("snapshot_date","2026-12-10"),false).state());
+            assertEquals(1,s.status("a").get("missing_from_refresh").asInt());
+            s.ingest("a",page(second.put("event_at","2026-12-11T01:00:00Z")),false);
+            assertEquals(0,s.status("a").get("missing_from_refresh").asInt());
+        }
+    }
+
+    @Test void blockedRefreshCannotReconcileButRetainsSafety()throws Exception {
+        other.put("phone","2025550112");
+        store.ingest("a",page(row,other),false);
+        ((ObjectNode)row.get("contact_prefs")).put("do_not_contact",true);
+        var dirty=full("bad",1,1,row,JSON.createObjectNode());
+        assertEquals("blocked",store.ingest("a",dirty,false).state());
+        assertEquals(0,store.status("a").get("missing_from_refresh").asInt());
+        assertFalse(Store.eligible(store.view("a").aliases().get("SYN-M-001")));
+        assertThrows(ImportLedger.Conflict.class,()->store.ingest("a",full("bad",1,1,other),false));
+        assertEquals("conflict",store.imports("a",1,0).at("/data/0/state").asText());
+        assertEquals(3,store.view("a").events());
+        assertThrows(IllegalArgumentException.class,()->store.ingest("a",full("empty",1,1),false));
+        assertThrows(IllegalArgumentException.class,()->store.ingest("a",full("claims",1,1,row),true));
+    }
+
+    @Test void refreshTrackingIsScopedAndTransactional()throws Exception {
+        other.put("phone","2025550112");
+        store.ingest("a",page(row).put("source_id","ehr"),false);
+        store.ingest("b",page(row),false);
+        var mvc=api();
+        mvc.perform(post("/v1/ingest/members").header("Authorization",TOKEN).header("X-Refresh-Id","r1")
+            .contentType("application/json").content(page(other).put("page",1).put("total_pages",1).toString()))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.state").value("complete"));
+        assertEquals(0,store.status("a").get("missing_from_refresh").asInt());
+        assertEquals(0,store.status("b").get("missing_from_refresh").asInt());
+        mvc.perform(post("/v1/imports").header("Authorization",TOKEN).contentType("application/json")
+            .content("{\"limit\":1}")).andExpect(jsonPath("$.data[0].import_id").value("r1"))
+            .andExpect(jsonPath("$.data[0].inserted").value(1)).andExpect(jsonPath("$.has_more").value(true));
+        assertEquals(1,store.imports("b",10,0).get("data").size());
+        mvc.perform(post("/v1/imports").contentType("application/json").content("{}")).andExpect(status().isUnauthorized());
+    }
+
     @Test void restContract() throws Exception {
         MockMvc mvc=api();
         mvc.perform(get("/health")).andExpect(status().isOk());
