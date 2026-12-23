@@ -28,21 +28,29 @@ public class Load {
         return Math.max(jitter,Math.max(0,seconds)*1000);
     }
 
-    static HttpResponse<Void> send(HttpClient client,HttpRequest request)throws InterruptedException,IOException {
+    // Five total attempts per page. A lost response may follow a successful commit,
+    // so every attempt reuses the same buffered request and refresh identifier.
+    static HttpResponse<Void> sendWithRetry(HttpClient client,HttpRequest request)throws InterruptedException,IOException {
         for(int attempt=0;attempt<MAX_ATTEMPTS;attempt++){
             String retryAfter=null;
+            String reason;
             try {
                 var response=client.send(request,HttpResponse.BodyHandlers.discarding());
                 int status=response.statusCode();
-                if(!TRANSIENT.contains(status)||attempt==MAX_ATTEMPTS-1)return response;
+                if(!TRANSIENT.contains(status))return response;
+                reason="http_"+status;
                 retryAfter=response.headers().firstValue("Retry-After").orElse(null);
             } catch(javax.net.ssl.SSLHandshakeException e){
                 throw new IOException("TLS handshake failed");
             } catch(IOException e){
-                if(attempt==MAX_ATTEMPTS-1)throw new IOException("Transport retries exhausted");
+                reason=e instanceof HttpTimeoutException ? "timeout" : "transport";
+            }
+            if(attempt+1==MAX_ATTEMPTS){
+                System.err.printf("{\"event\":\"retry_exhausted\",\"reason\":\"%s\",\"attempts\":%d}%n",reason,MAX_ATTEMPTS);
+                throw new IOException("Retry limit reached. Resume with the same inputs.");
             }
             long wait=delay(attempt,retryAfter);
-            System.err.printf("{\"event\":\"retry\",\"attempt\":%d,\"delay_ms\":%d}%n",attempt+2,wait);
+            System.err.printf("{\"event\":\"retry\",\"reason\":\"%s\",\"attempt\":%d,\"delay_ms\":%d}%n",reason,attempt+2,wait);
             Thread.sleep(wait);
         }
         throw new IllegalStateException();
@@ -81,7 +89,7 @@ public class Load {
                         .timeout(Duration.ofSeconds(60));
                     if(batch!=null && route.equals("members"))builder.header("X-Refresh-Id",batch);
                     // Capture bytes once so retries cannot pick up a modified file.
-                    var response=send(client,builder.POST(HttpRequest.BodyPublishers.ofByteArray(Files.readAllBytes(file))).build());
+                    var response=sendWithRetry(client,builder.POST(HttpRequest.BodyPublishers.ofByteArray(Files.readAllBytes(file))).build());
                     int status=response.statusCode();
                     if(route.equals("members") && batch!=null){
                         String state=response.headers().firstValue("X-Import-State").orElse("");
