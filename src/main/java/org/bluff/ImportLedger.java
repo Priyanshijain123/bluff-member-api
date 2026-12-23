@@ -46,6 +46,26 @@ final class ImportLedger {
                 """);
             s.execute("CREATE INDEX IF NOT EXISTS runs_tenant ON import_runs(tenant,seq DESC)");
             s.execute("""
+                CREATE TABLE IF NOT EXISTS incremental_evidence(
+                  tenant TEXT, source TEXT, digest TEXT,
+                  PRIMARY KEY(tenant,source,digest)) WITHOUT ROWID
+                """);
+            s.execute("""
+                CREATE TABLE IF NOT EXISTS full_evidence(
+                  tenant TEXT, source TEXT, digest TEXT, batch TEXT, promoted INTEGER NOT NULL DEFAULT 0,
+                  PRIMARY KEY(tenant,source,digest,batch)) WITHOUT ROWID
+                """);
+            // Old databases did not retain provenance. Pin existing visible events so
+            // replaying them in a pending refresh cannot hide a previous opt-out.
+            s.execute("""
+                INSERT OR IGNORE INTO full_evidence
+                SELECT tenant,source_id,digest,'',1 FROM events e WHERE kind='member'
+                AND NOT EXISTS (SELECT 1 FROM full_evidence f WHERE f.tenant=e.tenant
+                    AND f.source=e.source_id AND f.digest=e.digest)
+                AND NOT EXISTS (SELECT 1 FROM incremental_evidence i WHERE i.tenant=e.tenant
+                    AND i.source=e.source_id AND i.digest=e.digest)
+                """);
+            s.execute("""
                 CREATE TABLE IF NOT EXISTS refresh_pages(
                   tenant TEXT, source TEXT, batch TEXT, cutoff TEXT, page INTEGER, total INTEGER,
                   digest TEXT, keys_json TEXT, dirty INTEGER,
@@ -63,21 +83,26 @@ final class ImportLedger {
             throws SQLException {
         if(!p.full()) return new Progress(1,dirty?"rejected_rows":"committed");
         String digest=hash(String.join("",fingerprints.stream().sorted().toList()));
+        boolean overlap=false;
         try(var read=db.prepareStatement("""
-                SELECT cutoff,total,page,digest FROM refresh_pages WHERE tenant=? AND source=? AND batch=?
+                SELECT cutoff,total,page,digest,keys_json FROM refresh_pages WHERE tenant=? AND source=? AND batch=?
                 """)){
             read.setString(1,tenant);read.setString(2,p.source());read.setString(3,p.batch());
             try(var rs=read.executeQuery()){
                 while(rs.next()){
                     if(!rs.getString(1).equals(p.cutoff()) || rs.getInt(2)!=p.total() ||
                         rs.getInt(3)==p.number() && !rs.getString(4).equals(digest)) throw new Conflict();
+                    if(rs.getInt(3)!=p.number() && !overlap){
+                        if(rs.getString(4).equals(digest)) overlap=true;
+                        for(var key:JSON.readTree(rs.getString(5))) if(keys.contains(key.asText())) overlap=true;
+                    }
                 }
-            }
+            }catch(com.fasterxml.jackson.core.JsonProcessingException ex){throw new SQLException("Unreadable manifest",ex);}
         }
         try(var put=db.prepareStatement("INSERT INTO refresh_pages VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING")){
             put.setString(1,tenant);put.setString(2,p.source());put.setString(3,p.batch());
             put.setString(4,p.cutoff());put.setInt(5,p.number());put.setInt(6,p.total());
-            put.setString(7,digest);put.setString(8,JSON.valueToTree(keys).toString());put.setBoolean(9,dirty);
+            put.setString(7,digest);put.setString(8,JSON.valueToTree(keys).toString());put.setInt(9,overlap?2:dirty?1:0);
             put.executeUpdate();
         }
         int count;
@@ -85,6 +110,7 @@ final class ImportLedger {
             s.setString(1,tenant);s.setString(2,p.source());s.setString(3,p.batch());
             try(var rs=s.executeQuery()){
                 rs.next();count=rs.getInt(1);
+                if(rs.getInt(2)==2 || overlap) return new Progress(count,"duplicate_page");
                 if(rs.getInt(2)>0) return new Progress(count,"blocked");
                 if(count<p.total()) return new Progress(count,"pending");
             }
@@ -124,9 +150,20 @@ final class ImportLedger {
             }catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new SQLException("Unreadable manifest",e);}
         }
         if(cutoffs.isEmpty())return;
+        // Full pages can change safety immediately, but only the completed manifest
+        // or independently received incremental evidence can restore membership.
+        record Evidence(String source,String digest){}
+        var incremental=new HashSet<Evidence>();
+        try(var s=db.prepareStatement("SELECT source,digest FROM incremental_evidence WHERE tenant=?")){
+            s.setString(1,tenant);
+            try(var rs=s.executeQuery()){
+                while(rs.next())incremental.add(new Evidence(rs.getString(1),rs.getString(2)));
+            }
+        }
         for(var e:events){
             var cutoff=cutoffs.get(e.source());
-            if(cutoff!=null && e.time().isAfter(cutoff) && !day(e.get("event_at")).isAfter(today)) present.add(e.key());
+            if(cutoff!=null && e.time().isAfter(cutoff) && !day(e.get("event_at")).isAfter(today)
+                && incremental.contains(new Evidence(e.source(),e.digest()))) present.add(e.key());
         }
         for(var entry:scoped.entrySet()){
             if(!cutoffs.containsKey(entry.getKey().source_id()) || present.contains(entry.getKey())) continue;

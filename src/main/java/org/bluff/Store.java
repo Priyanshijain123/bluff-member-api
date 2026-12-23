@@ -15,7 +15,7 @@ final class Store implements AutoCloseable {
     private final Map<String,View> cache = new HashMap<>();
     record View(List<ObjectNode> people, Map<String,ObjectNode> aliases, int events,
                 Map<Merge.Alias,ObjectNode> scoped, Set<String> ambiguous, int futureEvents, int futureOnlyKeys) {}
-    private record Input(String source,String payload) {}
+    private record Input(String source,String payload,boolean wrongNumberHold) {}
     record IngestResult(int inserted, int duplicates, int rejected, List<Integer> indexes,
                         List<Integer> safety_review, List<Integer> unlinked_safety,
                         String receipt,String state,int pages_received) {}
@@ -27,6 +27,7 @@ final class Store implements AutoCloseable {
             var dnc=prefs.path("do_not_contact");
             var phone=prefs.path("phone");
             boolean safety=!claims && (row.hasNonNull("deceased_date")
+                || wrongNumber(row.path("last_contact_outcome").asText(null))
                 || (prefs.has("do_not_contact") && (!dnc.isBoolean() || dnc.asBoolean()))
                 || (prefs.has("phone") && (!phone.isBoolean() || !phone.asBoolean())));
             String key=row.path("member_key").asText();
@@ -42,6 +43,11 @@ final class Store implements AutoCloseable {
             s.execute("PRAGMA journal_mode=WAL");
             s.execute("PRAGMA busy_timeout=3000");
             s.execute("CREATE TABLE IF NOT EXISTS imports(tenant TEXT PRIMARY KEY,last_ingest TEXT NOT NULL)");
+            s.execute("""
+                CREATE TABLE IF NOT EXISTS undated_phone_holds(
+                  tenant TEXT,source TEXT,digest TEXT,
+                  PRIMARY KEY(tenant,source,digest)) WITHOUT ROWID
+                """);
         }
         migrateSources();
         ledger=new ImportLedger(db);
@@ -101,8 +107,8 @@ final class Store implements AutoCloseable {
             manifest=ImportLedger.Page.parse(page,claims,today);
             return commitPage(tenant,page,claims,manifest,receipt,started);
         } catch (SQLException | RuntimeException ex) {
-            String state=ex instanceof ImportLedger.Conflict?"conflict":
-                ex instanceof IllegalArgumentException?"invalid":"failed";
+            if(ex instanceof ImportLedger.Conflict)throw ex; // conflict receipt committed with the holds
+            String state=ex instanceof IllegalArgumentException?"invalid":"failed";
             if(manifest==null)manifest=new ImportLedger.Page("unknown",null,"",null,0,0);
             try {
                 ledger.log(tenant,receipt,started,claims,manifest,page.path("data").size(),0,0,0,
@@ -135,13 +141,20 @@ final class Store implements AutoCloseable {
                 String resolved=source(data.get(i),pageSource==null ? DEFAULT_SOURCE : pageSource);
                 check(pageSource==null || pageSource.equals(resolved));
                 sourceId=resolved;
-                var parsed=parse(data.get(i),page.path("snapshot_date").asText(),today,claims);
+                var input=data.get(i);
+                if(manifest.full() && page.has("snapshot_at") && input.isObject() && !input.hasNonNull("event_at"))
+                    input=((ObjectNode)input).deepCopy().put("event_at",manifest.cutoff());
+                var parsed=parse(input,page.path("snapshot_date").asText(),today,claims);
+                // Older fingerprints omitted outcomes with unusable times. Retain the warning
+                // separately so replay upgrades safety without duplicating the original event.
+                boolean undated=parsed.remove("undated_wrong_number")!=null;
                 String payload=parsed.toString();
-                values.add(new Input(sourceId,payload));
+                values.add(new Input(sourceId,payload,undated));
                 if(manifest.full()){
                     fingerprints.add(hash("valid:"+payload));
-                    keys.add(parsed.get("member_key").asText());
-                    if(day(parsed.get("event_at").asText()).isAfter(today)) suspect=true;
+                    if(!keys.add(parsed.get("member_key").asText())) suspect=true;
+                    if(day(parsed.get("event_at").asText()).isAfter(today) ||
+                        !usablePhone(parsed.get("phone").asText())) suspect=true;
                 }
             } catch (IllegalArgumentException | DateTimeException e) {
                 var bad=Rejection.from(sourceId,data.get(i),claims);
@@ -158,17 +171,64 @@ final class Store implements AutoCloseable {
         String now=Instant.now().toString();
         db.setAutoCommit(false);
         int inserted=0;
+        boolean conflict=false, evidenceChanged=false;
         ImportLedger.Progress progress;
         try (var put=db.prepareStatement("INSERT INTO events(tenant,kind,digest,payload,source_id) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING");
+             var evidence=db.prepareStatement("INSERT INTO incremental_evidence VALUES(?,?,?) ON CONFLICT DO NOTHING");
+             var hold=db.prepareStatement("INSERT OR IGNORE INTO undated_phone_holds VALUES(?,?,?)");
+             var staged=db.prepareStatement("INSERT OR IGNORE INTO full_evidence(tenant,source,digest,batch) VALUES(?,?,?,?)");
              var quarantine=db.prepareStatement("INSERT INTO quarantine(tenant,kind,digest,safety,hold_key,first_seen,source_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING");
              var stamp=db.prepareStatement("INSERT OR REPLACE INTO imports VALUES(?,?)")) {
+            try {
+                progress=ledger.accept(tenant,manifest,fingerprints,keys,suspect || !invalid.isEmpty());
+            } catch(ImportLedger.Conflict mismatch) {
+                // No ordinary changes from a conflicting page. Keep any incoming safety evidence.
+                conflict=true;
+                progress=new ImportLedger.Progress(0,"conflict");
+                values.clear();
+                for(int i=0;i<data.size();i++){
+                    if(invalid.contains(i))continue;
+                    var bad=Rejection.from(manifest.source(),data.get(i),false);
+                    if(bad.safety()){
+                        rejected.add(bad);
+                        safety.add(i);
+                    }
+                }
+            }
             put.setString(1,tenant);
             put.setString(2,kind);
             for (var value:values) {
-                put.setString(3,hash(value.payload()));
+                String digest=hash(value.payload());
+                put.setString(3,digest);
                 put.setString(4,value.payload());
                 put.setString(5,value.source());
                 inserted+=put.executeUpdate();
+                if(value.wrongNumberHold()){
+                    hold.setString(1,tenant);
+                    hold.setString(2,value.source());
+                    hold.setString(3,digest);
+                    evidenceChanged |= hold.executeUpdate()>0;
+                }
+                if(!claims && !manifest.full()){
+                    evidence.setString(1,tenant);
+                    evidence.setString(2,value.source());
+                    evidence.setString(3,digest);
+                    evidenceChanged |= evidence.executeUpdate()>0;
+                } else if(manifest.full()){
+                    staged.setString(1,tenant);
+                    staged.setString(2,value.source());
+                    staged.setString(3,digest);
+                    staged.setString(4,manifest.batch());
+                    staged.executeUpdate();
+                }
+            }
+            if(progress.state().equals("complete")){
+                try(var promote=db.prepareStatement("UPDATE full_evidence SET promoted=1 WHERE tenant=? AND source=? AND batch=? AND promoted=0")){
+                    promote.setString(1,tenant);
+                    promote.setString(2,manifest.source());
+                    promote.setString(3,manifest.batch());
+                    evidenceChanged |= promote.executeUpdate()>0;
+                }
             }
             for (var bad:rejected) {
                 quarantine.setString(1,tenant);
@@ -185,10 +245,9 @@ final class Store implements AutoCloseable {
                 stamp.setString(2,now);
                 stamp.executeUpdate();
             }
-            progress=ledger.accept(tenant,manifest,fingerprints,keys,suspect || !invalid.isEmpty());
             ledger.log(tenant,receipt,started,claims,manifest,data.size(),inserted,values.size()-inserted,
-                invalid.size(),progress);
-            View next=!claims && (inserted>0 || !safety.isEmpty() || progress.state().equals("complete"))
+                conflict?data.size():invalid.size(),progress);
+            View next=!claims && (inserted>0 || evidenceChanged || !safety.isEmpty() || progress.state().equals("complete"))
                 ? rebuild(tenant,now,false) : null;
             db.commit();
             if (next!=null) cache.put(tenant,next);
@@ -196,10 +255,11 @@ final class Store implements AutoCloseable {
             db.rollback();
             throw e;
         } finally { db.setAutoCommit(true); }
-        if (!invalid.isEmpty()) {
+        if (!invalid.isEmpty() || conflict) {
             System.out.printf("{\"event\":\"ingest_rejections\",\"rejected\":%d,\"safety_review\":%d,\"unlinked_safety\":%d}%n",
-                invalid.size(),safety.size(),unlinked.size());
+                conflict?data.size():invalid.size(),safety.size(),unlinked.size());
         }
+        if(conflict)throw new ImportLedger.Conflict();
         return new IngestResult(inserted,values.size()-inserted,invalid.size(),invalid,safety,unlinked,
             receipt,progress.state(),progress.pages());
     }
@@ -217,15 +277,27 @@ final class Store implements AutoCloseable {
 
     private View rebuild(String tenant,String recordedAt,boolean baseline) throws SQLException {
         var events=new ArrayList<Merge.Event>();
-        try (var s=db.prepareStatement("SELECT source_id,digest,payload FROM events WHERE tenant=? AND kind='member'")) {
+        var staged=new ArrayList<Merge.Event>();
+        try (var s=db.prepareStatement("""
+                SELECT source_id,digest,payload,
+                EXISTS(SELECT 1 FROM incremental_evidence i WHERE i.tenant=e.tenant AND i.source=e.source_id AND i.digest=e.digest)
+                OR EXISTS(SELECT 1 FROM full_evidence f WHERE f.tenant=e.tenant AND f.source=e.source_id
+                    AND f.digest=e.digest AND f.promoted=1),
+                EXISTS(SELECT 1 FROM undated_phone_holds h WHERE h.tenant=e.tenant AND h.source=e.source_id AND h.digest=e.digest)
+                FROM events e WHERE tenant=? AND kind='member'
+                """)) {
             s.setString(1,tenant);
             try (var rs=s.executeQuery()) {
-                while (rs.next()) events.add(new Merge.Event(rs.getString(1),rs.getString(2),(ObjectNode)JSON.readTree(rs.getString(3))));
+                while (rs.next()) {
+                    var payload=(ObjectNode)JSON.readTree(rs.getString(3));
+                    if(rs.getBoolean(5))payload.put("undated_wrong_number",true);
+                    (rs.getBoolean(4)?events:staged).add(new Merge.Event(rs.getString(1),rs.getString(2),payload));
+                }
             }
         } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
             throw new SQLException("Unreadable event payload",e);
         }
-        var projection=Merge.project(tenant,events,today);
+        var projection=Merge.project(tenant,events,today,staged);
         var people=projection.people();
         var aliases=new HashMap<String,ObjectNode>();
         var scoped=new HashMap<Merge.Alias,ObjectNode>();
@@ -243,6 +315,10 @@ final class Store implements AutoCloseable {
         for (var alias:projection.futureOnly()) {
             if (aliases.containsKey(alias.member_key())) ambiguous.add(alias.member_key());
         }
+        for(var e:staged){
+            String raw=e.key().member_key();
+            if(!scoped.containsKey(e.key()) && aliases.containsKey(raw)) ambiguous.add(raw);
+        }
         ambiguous.forEach(aliases::remove);
         // Check all source aliases, including keys that first appeared in a rejected row.
         try (var s=db.prepareStatement("SELECT DISTINCT source_id,hold_key FROM quarantine WHERE tenant=? AND hold_key IS NOT NULL")) {
@@ -258,7 +334,7 @@ final class Store implements AutoCloseable {
             }
         }
         ledger.reconcile(tenant,events,scoped,today);
-        var view=new View(people,Map.copyOf(aliases),events.size(),Map.copyOf(scoped),Set.copyOf(ambiguous),
+        var view=new View(people,Map.copyOf(aliases),events.size()+staged.size(),Map.copyOf(scoped),Set.copyOf(ambiguous),
             projection.futureEvents(),projection.futureOnly().size());
         if (recordedAt!=null) audit.record(tenant,projection,today,recordedAt,baseline);
         return view;

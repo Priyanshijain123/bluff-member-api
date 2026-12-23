@@ -43,6 +43,16 @@ final class Events {
         if (!ok) throw new IllegalArgumentException();
     }
 
+    static boolean usablePhone(String digits) {
+        return digits.matches("[2-9][0-9]{2}[2-9][0-9]{6}") &&
+            !digits.chars().allMatch(c -> c==digits.charAt(0)) &&
+            !digits.equals("9876543210");
+    }
+
+    static boolean wrongNumber(String outcome) {
+        return outcome!=null && "wrong_number".equals(norm(outcome).replaceAll("[ -]+","_"));
+    }
+
     private static String text(JsonNode r, String field) {
         JsonNode x = r.path(field);
         check(x.isTextual() && !x.asText().isBlank() && x.asText().length() <= 150);
@@ -71,8 +81,10 @@ final class Events {
         out.put("first_name",text(r,"first_name")).put("last_name",text(r,"last_name"));
         int year = r.path("birth_year").asInt();
         check(r.path("birth_year").isInt() && year >= 1800 && year <= today.getYear());
-        out.put("birth_year",year).put("sex",text(r,"sex"))
-           .put("phone",text(r,"phone").replaceAll("\\D","").replaceFirst("^1(?=\\d{10}$)",""));
+        String raw=text(r,"phone").trim();
+        String digits=raw.replaceAll("\\D","").replaceFirst("^1(?=\\d{10}$)","");
+        boolean usable=raw.matches("\\+?[0-9(). -]+") && usablePhone(digits);
+        out.put("birth_year",year).put("sex",text(r,"sex")).put("phone",usable?digits:"");
         for (String f : List.of("preferred_language","care_manager","risk_level"))
             out.put(f,text(r,f));
         check(RISK.containsKey(out.get("risk_level").asText()) && r.path("open_gaps").isArray());
@@ -116,6 +128,14 @@ final class Events {
         out.put("last_contact_at",contact)
            .put("last_contact_outcome",contact == null ? null : r.path("last_contact_outcome").asText(null))
            .put("issue",issue);
+        if(contact==null && wrongNumber(r.path("last_contact_outcome").asText(null)))
+            out.put("undated_wrong_number",true);
+        if(r.hasNonNull("phone_verified_at")){
+            String verified=instant(text(r,"phone_verified_at"));
+            check(usable && !day(verified).isAfter(today) &&
+                !Instant.parse(verified).isAfter(Instant.parse(event)));
+            out.put("phone_verified_at",verified);
+        }
         return out;
     }
 

@@ -55,7 +55,7 @@ public class MemberController {
         }
         var result=store.ingest(tenant,page,kind.equals("claims"));
         int status=result.rejected()==0 ? 200 : (result.inserted()+result.duplicates()>0 ? 207 : 422);
-        if(status==200 && Set.of("blocked","cutoff_conflict").contains(result.state())) status=207;
+        if(status==200 && Set.of("blocked","cutoff_conflict","duplicate_page").contains(result.state())) status=207;
         return ResponseEntity.status(status).header("X-Import-State",result.state()).body(result);
     }
 

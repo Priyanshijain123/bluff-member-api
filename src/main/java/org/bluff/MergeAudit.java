@@ -41,9 +41,14 @@ final class MergeAudit {
         var safety=d.putArray("safety_evidence");
         java.util.stream.Stream.concat(rows.stream(),holds.stream()
             .sorted(Comparator.comparing(Merge.Event::digest).thenComparing(Merge.Event::source)))
-            .filter(e -> holds.contains(e) || e.pref("do_not_contact") || e.get("deceased_date")!=null)
+            .filter(e -> holds.contains(e) || e.pref("do_not_contact") || e.get("deceased_date")!=null ||
+                wrongNumber(e.get("last_contact_outcome")) || e.data().path("undated_wrong_number").asBoolean()
+                || e.get("phone_verified_at")!=null)
             .forEach(e -> safety.addObject().put("source_id",e.source()).put("digest",e.digest())
-                .put("future",holds.contains(e)).put("opt_out",e.pref("do_not_contact"))
+                .put("future",holds.contains(e) && !e.data().has("staged_safety")).put("opt_out",e.pref("do_not_contact"))
+                .put("pending",e.data().has("staged_safety"))
+                .put("wrong_number",wrongNumber(e.get("last_contact_outcome")) || e.data().path("undated_wrong_number").asBoolean())
+                .put("phone_verified_at",e.get("phone_verified_at"))
                 .put("death_reported",e.get("deceased_date")!=null));
         return d;
     }

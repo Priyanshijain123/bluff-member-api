@@ -30,16 +30,24 @@ final class Merge {
                       Map<String,ObjectNode> decisions) {}
     private record Match(Block block, Identity identity) {}
 
-    static Projection project(String tenant, List<Event> history, LocalDate today) {
+    static Projection project(String tenant, List<Event> history, LocalDate today,List<Event> staged) {
         // Future events may impose safety holds, but cannot establish identity or supply clinical fields.
         var partition=history.stream().collect(Collectors.partitioningBy(e -> day(e.get("event_at")).isAfter(today)));
         var events=partition.get(false);
         var future=partition.get(true);
-        var futureByKey=future.stream().collect(Collectors.groupingBy(Event::key));
-        var futureByMatch=future.stream().collect(Collectors.groupingBy(e -> new Match(e.block(),e.identity())));
+        var restrictions=new ArrayList<>(future);
+        for(var e:staged){
+            if(e.pref("do_not_contact") || !e.pref("phone") || e.get("deceased_date")!=null ||
+                wrongNumber(e.get("last_contact_outcome")) || e.data().path("undated_wrong_number").asBoolean()){
+                e.data().put("staged_safety",true);
+                restrictions.add(e);
+            }
+        }
+        var holdsByKey=restrictions.stream().collect(Collectors.groupingBy(Event::key));
+        var holdsByMatch=restrictions.stream().collect(Collectors.groupingBy(e -> new Match(e.block(),e.identity())));
         var conflicts = new HashSet<Alias>();
         var byKey = events.stream().collect(Collectors.groupingBy(Event::key));
-        var futureOnly=new HashSet<>(futureByKey.keySet());
+        var futureOnly=future.stream().map(Event::key).collect(Collectors.toSet());
         futureOnly.removeAll(byKey.keySet());
         var blocks = events.stream().collect(Collectors.groupingBy(Event::block));
         byKey.forEach((key,rows) -> {
@@ -47,7 +55,7 @@ final class Merge {
                 rows.stream().map(Event::identity).distinct().count()>1) conflicts.add(key);
         });
         blocks.forEach((block,rows) -> {
-            if (block.phone().length()!=10 || rows.stream().map(Event::identity).distinct().count()>1 ||
+            if (!usablePhone(block.phone()) || rows.stream().map(Event::identity).distinct().count()>1 ||
                 rows.stream().anyMatch(e -> conflicts.contains(e.key())))
                 rows.forEach(e -> conflicts.add(e.key()));
         });
@@ -62,10 +70,10 @@ final class Merge {
         groups.forEach((key,rows) -> {
             var holds=new HashSet<Event>();
             rows.stream().map(Event::key).distinct().forEach(alias ->
-                holds.addAll(futureByKey.getOrDefault(alias,List.of())));
+                holds.addAll(holdsByKey.getOrDefault(alias,List.of())));
             if (key instanceof Block block) {
                 var match=new Match(block,rows.getFirst().identity());
-                holds.addAll(futureByMatch.getOrDefault(match,List.of()));
+                holds.addAll(holdsByMatch.getOrDefault(match,List.of()));
             }
             var person=golden(tenant,rows,today,key instanceof Alias,holds);
             result.add(person);
@@ -84,7 +92,8 @@ final class Merge {
         Event winner = rows.getFirst();
         var tied = rows.stream().filter(e -> e.time().equals(winner.time())).toList();
         Event contact = rows.stream().filter(e -> e.get("last_contact_at")!=null)
-            .max(Comparator.comparing(e -> Instant.parse(e.get("last_contact_at")))).orElse(null);
+            .max(Comparator.comparing((Event e) -> Instant.parse(e.get("last_contact_at")))
+                .thenComparing(e -> wrongNumber(e.get("last_contact_outcome")))).orElse(null);
         String death = rows.stream().map(e -> e.get("deceased_date")).filter(Objects::nonNull)
             .findFirst().orElseGet(() -> holds.stream().map(e -> e.get("deceased_date"))
                 .filter(Objects::nonNull).min(String::compareTo).orElse(null));
@@ -94,7 +103,8 @@ final class Merge {
         if (dnc) reasons.add("opt_out");
         if (death!=null) reasons.add("deceased");
         if (review) reasons.add("identity_review");
-        if (!holds.isEmpty()) reasons.add("future_event");
+        if (holds.stream().anyMatch(e -> !e.data().has("staged_safety"))) reasons.add("future_event");
+        if (holds.stream().anyMatch(e -> e.data().has("staged_safety"))) reasons.add("pending_safety");
         var managers=new TreeMap<String,String>();
         for (Event e:tied) {
             String name=e.get("care_manager").trim();
@@ -104,13 +114,16 @@ final class Merge {
         if (managerConflict) reasons.add("care_manager_conflict");
         if (tied.stream().map(e -> e.data().get("open_gaps")).distinct().count()>1) reasons.add("gap_conflict");
         if (!winner.pref("phone") || tied.stream().anyMatch(e -> !e.pref("phone"))) reasons.add("phone_disabled");
-        if (contact!=null && "wrong_number".equals(contact.get("last_contact_outcome"))) reasons.add("wrong_number");
+        if (rows.stream().anyMatch(e -> !usablePhone(e.get("phone")))) reasons.add("invalid_phone");
+        if (unresolvedWrongNumber(rows,holds)) reasons.add("wrong_number");
 
         LocalDate appointment = nextAppointment(rows,today);
         long days = contact==null ? 365 : ChronoUnit.DAYS.between(day(contact.get("last_contact_at")),today);
         ObjectNode p = winner.data().deepCopy();
         p.remove("issue");
         p.remove("appointment_status");
+        p.remove("undated_wrong_number");
+        p.remove("phone_verified_at");
         // A newly linked alias must not rename an otherwise unchanged identity.
         var identity=review ? List.of(tenant,"review",winner.key())
                             : List.of(tenant,"matched",winner.block(),winner.identity());
@@ -133,6 +146,26 @@ final class Merge {
         p.put("deprioritised",appointment!=null && !appointment.isAfter(today.plusDays(14)));
         p.put("staleness_days",days).put("score",days*RISK.get(winner.get("risk_level"))*p.get("open_gaps").size());
         return p;
+    }
+
+    private static boolean unresolvedWrongNumber(List<Event> rows,Set<Event> future) {
+        // Suspect times cannot establish that a verification happened after the report.
+        if(future.stream().anyMatch(e -> wrongNumber(e.get("last_contact_outcome")) ||
+            e.data().path("undated_wrong_number").asBoolean()))return true;
+        var verified=new HashMap<String,Instant>();
+        for(var e:rows){
+            if(e.data().path("undated_wrong_number").asBoolean())return true;
+            if(e.get("phone_verified_at")!=null)
+                verified.merge(e.get("phone"),Instant.parse(e.get("phone_verified_at")),
+                    (a,b)->a.isAfter(b)?a:b);
+        }
+        for(var e:rows){
+            if(!wrongNumber(e.get("last_contact_outcome")))continue;
+            Instant proof=verified.get(e.get("phone"));
+            if(proof==null || e.get("last_contact_at")==null ||
+                !proof.isAfter(Instant.parse(e.get("last_contact_at"))))return true;
+        }
+        return false;
     }
 
     // Rows are newest first. Each feed reports its own single next appointment.
