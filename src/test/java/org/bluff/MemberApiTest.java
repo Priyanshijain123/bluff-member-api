@@ -702,8 +702,14 @@ class MemberApiTest {
             .content("{\"care_manager\":\"Example A\"}");
         mvc.perform(req).andExpect(jsonPath("$.as_of").value("2026-12-12"))
             .andExpect(jsonPath("$.data[0].today_score").value(49.5));
-        controller.multiGap=true;
-        mvc.perform(req).andExpect(jsonPath("$.data[0].today_score").value(67.5));
+        // High risk × one gap × 11 days beats high risk × two gaps × 5 days.
+        mvc.perform(req).andExpect(jsonPath("$.data[0].score").value(33))
+            .andExpect(jsonPath("$.data[1].score").value(30))
+            .andExpect(jsonPath("$.data[1].today_score").value(45.0));
+        controller.yearEndBoost=false;
+        mvc.perform(req).andExpect(jsonPath("$.data[0].today_score").value(33.0))
+            .andExpect(jsonPath("$.data[1].today_score").value(30.0));
+        controller.yearEndBoost=true;
         assertEquals(30,store.view("a").people().getFirst().get("score").asInt());
         ((ObjectNode)other.get("contact_prefs")).put("do_not_contact",true);
         store.ingest("a",page(other),false);

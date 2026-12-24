@@ -18,8 +18,6 @@ public class MemberController {
     private final Store store;
     @org.springframework.beans.factory.annotation.Value("${TODAY20_YEAR_END_BOOST:true}")
     boolean yearEndBoost=true;
-    @org.springframework.beans.factory.annotation.Value("${TODAY20_MULTI_GAP:false}")
-    boolean multiGap;
     private final Clock clock;
     private record Coverage(String away,String first,String second,LocalDate start,LocalDate end,int firstPercent) {
         boolean active(LocalDate day) { return !day.isBefore(start) && !day.isAfter(end); }
@@ -153,11 +151,9 @@ public class MemberController {
         return ChronoUnit.DAYS.between(day,LocalDate.of(day.getYear(),12,31))<30;
     }
 
-    private double todayScore(ObjectNode p,boolean boost) {
-        double base=p.get("score").asLong();
-        if(!boost) return base;
-        int gaps=p.get("open_gaps").size();
-        return 1.5 * (multiGap ? base + (base/gaps)*(gaps-1) : base);
+    private static double todayScore(ObjectNode p,boolean boost) {
+        // The golden score already includes the open-gap count exactly once.
+        return p.get("score").asLong() * (boost ? 1.5 : 1.0);
     }
 
     @PostMapping(value="/v1/today-20",consumes="application/json")
@@ -181,7 +177,7 @@ public class MemberController {
             .thenComparing(p->p.get("id").asText());
         var data=panel.stream().sorted(order).limit(20)
             .map(p->p.deepCopy().put("today_score",todayScore(p,boost))).toList();
-        return Map.of("as_of",day.toString(),"year_end_boost",boost,"multi_gap_bonus",boost && multiGap,
+        return Map.of("as_of",day.toString(),"year_end_boost",boost,
             "total",data.size(),"data",data);
     }
 

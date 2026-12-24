@@ -43,7 +43,7 @@ Assume a calendar measure year. With 0–29 days remaining until December 31, mu
 
 Today's 20 uses the Virginia calendar (America/New_York) at request time. It recomputes the panel on the first request each day and after member changes. This updates appointment windows, staleness and coverage without changing the AS_OF used by priority or ingestion. Keep AS_OF and imports current. A new calendar day cannot supply missing claims or contact updates.
 
-Optional TODAY20_MULTI_GAP=true counts each gap after the first twice before the 1.5x multiplier, only while the year-end boost is active. For example, two gaps scoring 30 become 67.5 and overtake a single gap scoring 33 (49.5). The default is false. The response reports multi_gap_bonus. Disable this option and restart to return to uniform weighting.
+Base score = risk tier × number of open gaps × days since last contact. Low, Moderate, High and Very High map to 1, 2, 3 and 4. Missing contact history uses 365 days. Within the same appointment group, a High member with one gap and 11 days scores 33, ahead of a High member with two gaps and five days scoring 30. The year-end scores are 49.5 and 45 respectively.
 
 Optional tenant-specific leave coverage uses `TODAY20_COVERAGE` JSON. Example for a single synthetic tenant:
 
