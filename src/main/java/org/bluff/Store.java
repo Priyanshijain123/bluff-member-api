@@ -392,6 +392,8 @@ final class Store implements AutoCloseable {
         }
     }
 
+    LocalDate asOf() { return today; }
+
     static boolean eligible(ObjectNode p) {
         return p.get("can_contact").asBoolean() && !p.get("open_gaps").isEmpty();
     }

@@ -689,6 +689,89 @@ class MemberApiTest {
             .content("{\"care_manager\":\"Example A\"}")).andExpect(jsonPath("$.total").value(1));
     }
 
+    @Test void today20MultipliesOnlyNewScoresInFinal29Days() throws Exception {
+        assertFalse(MemberController.yearEndWindow(LocalDate.parse("2026-12-01")));
+        assertTrue(MemberController.yearEndWindow(LocalDate.parse("2026-12-02")));
+        assertTrue(MemberController.yearEndWindow(LocalDate.parse("2028-12-31")));
+        assertFalse(MemberController.yearEndWindow(LocalDate.parse("2027-01-01")));
+        other.put("phone","2025550199").put("risk_level","Low").withArray("open_gaps").add("COL-E");
+        store.ingest("a",page(row,other),false);
+        var controller=new MemberController(store);
+        var mvc=MockMvcBuilders.standaloneSetup(controller)
+            .addFilters(new AccessFilter(JSON.createObjectNode().put("a","a".repeat(32)).toString())).build();
+        var body="{\"care_manager\":\"Example A\"}";
+        var original=post("/v1/priority").header("Authorization",TOKEN).contentType("application/json").content(body);
+        var today=post("/v1/today-20").header("Authorization",TOKEN).contentType("application/json").content(body);
+        var before=mvc.perform(original).andExpect(jsonPath("$.data[0].score").value(30))
+            .andReturn().getResponse().getContentAsString();
+        mvc.perform(today).andExpect(status().isOk()).andExpect(jsonPath("$.total").value(2))
+            .andExpect(jsonPath("$.data[0].score").value(30)).andExpect(jsonPath("$.data[0].today_score").value(45.0))
+            .andExpect(jsonPath("$.data[1].today_score").value(30.0));
+        controller.yearEndBoost=false;
+        mvc.perform(today).andExpect(jsonPath("$.data[0].today_score").value(30.0));
+        assertEquals(before,mvc.perform(original).andReturn().getResponse().getContentAsString());
+    }
+
+    @Test void coverageSplitsEligibleMembersOnceAndSharesTheSameCap() throws Exception {
+        var controller=new MemberController(store);
+        var config="""
+            {"a":{"away":"Away","first":"One","second":"Two","start":"2026-12-11","end":"2026-12-11"}}
+            """;
+        controller.configureCoverage(config);
+        var mvc=MockMvcBuilders.standaloneSetup(controller).addFilters(new AccessFilter(
+            JSON.createObjectNode().put("a","a".repeat(32)).toString())).build();
+        for(int i=0;i<44;i++){
+            var p=row.deepCopy().put("member_key","SYN-M-"+(200+i)).put("phone","20255501"+(10+i))
+                .put("care_manager",i<6?"Away":i<25?"One":"Two").put("risk_level",i<6?"High":"Low");
+            if(i==5)p.put("deceased_date","2026-12-01");
+            store.ingest("a",page(p),false);
+        }
+        var ids=new java.util.HashSet<String>();
+        int covered=0;
+        for(String manager:java.util.List.of("One","Two","Away")){
+            var output=mvc.perform(post("/v1/today-20").header("Authorization",TOKEN).contentType("application/json")
+                .content(JSON.createObjectNode().put("care_manager",manager).toString()))
+                .andExpect(jsonPath("$.total").value(manager.equals("Away")?0:20))
+                .andReturn().getResponse().getContentAsByteArray();
+            for(var p:JSON.readTree(output).get("data")){
+                assertTrue(ids.add(p.get("id").asText()));
+                if(p.get("care_manager").asText().equals("Away"))covered++;
+            }
+        }
+        assertEquals(5,covered);
+        var body=JSON.createObjectNode().put("care_manager","Away").toString();
+        mvc.perform(post("/v1/priority").header("Authorization",TOKEN).contentType("application/json").content(body))
+            .andExpect(jsonPath("$.total").value(5));
+        controller.configureCoverage(config.replace("2026-12-11","2026-12-10"));
+        mvc.perform(post("/v1/today-20").header("Authorization",TOKEN).contentType("application/json").content(body))
+            .andExpect(jsonPath("$.total").value(5));
+    }
+
+    @Test void today20CapsAfterSafetyTenantManagerAndBookingRules() throws Exception {
+        for(int i=0;i<26;i++){
+            var p=row.deepCopy().put("member_key","SYN-M-"+(100+i)).put("phone","20255501"+(10+i));
+            if(i<5)p.put("risk_level","Very High");
+            if(i==0)p.put("deceased_date","2026-12-01");
+            if(i==1)((ObjectNode)p.get("contact_prefs")).put("do_not_contact",true);
+            if(i==2)p.put("next_appointment_date","2026-12-25");
+            if(i==3)p.put("care_manager","Other");
+            if(i==4)p.putArray("open_gaps");
+            store.ingest("a",page(p),false);
+        }
+        var mvc=api();
+        var body="{\"care_manager\":\" example A \"}";
+        var route="/v1/today-20";
+        mvc.perform(post(route).header("Authorization",TOKEN).contentType("application/json").content(body))
+            .andExpect(jsonPath("$.data.length()").value(20))
+            .andExpect(jsonPath("$.data[0].score").value(30))
+            .andExpect(jsonPath("$.data[19].deprioritised").value(false));
+        mvc.perform(post(route).header("Authorization","Bearer "+"b".repeat(32)).contentType("application/json").content(body))
+            .andExpect(jsonPath("$.total").value(0));
+        mvc.perform(post(route).contentType("application/json").content(body)).andExpect(status().isUnauthorized());
+        mvc.perform(post(route).header("Authorization",TOKEN).contentType("application/json").content("{}"))
+            .andExpect(status().is(422));
+    }
+
     @Test void duplicateConsentOrTrailingDocumentRejectsWholeRequest() throws Exception {
         var body=page(row).toString();
         var mvc=api();

@@ -29,6 +29,28 @@ docker run -d --name bluff -p 127.0.0.1:8080:8080 -e TENANT_KEYS -v bluff-data:/
 
 Run one replica with a persistent writable volume at /data. Configure PORT, HOST, DB_PATH and AS_OF as needed. Set TENANT_KEYS through a secret manager to a JSON map of tenant names to unique random keys of at least 32 characters. Restart to rotate. Terminate HTTPS at a trusted gateway, rate-limit requests and disable capture of URLs, bodies and headers. Back up SQLite using an online backup with tested recovery. Never commit keys, exports or database files.
 
+## Today's 20
+
+Send an authenticated `POST /v1/today-20` with just the care manager in the JSON body.
+
+```sh
+curl -fsS "$API_URL/v1/today-20" -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' -d '{"care_manager":"Example A"}'
+```
+
+The response includes `as_of`, `year_end_boost`, `total` (returned count) and up to 20 rows in `data`. Eligibility, manager matching and the 14-day appointment rule follow priority. Booked members come last. Within each group sort by descending `today_score`, then golden ID. Each row retains its original `score`.
+
+Assume a calendar measure year. With 0–29 days remaining until December 31, multiply every eligible base score by 1.5 without rounding. This changes score magnitude and preserves ordering. Set `TODAY20_YEAR_END_BOOST=false` and restart to restore base scores. The original priority endpoint ignores both settings.
+
+Optional tenant-specific leave coverage uses `TODAY20_COVERAGE` JSON. Example for a single synthetic tenant:
+
+```json
+{"demo":{"away":"Example A","first":"Example B","second":"Example C","start":"2026-12-07","end":"2026-12-13","first_percent":50}}
+```
+
+Start and end are inclusive. Configure roles using values from the feed. The current golden care_manager determines ownership on each request. The absent manager gets zero calls. Take the first eight hex digits of the golden ID digest modulo 100. Buckets below first_percent (1–99, default 50) belong to the first colleague and all others to the second. This guarantees one assignment per covered ID, independent of other members, but panel sizes can vary. Combine each share with the caller's own panel before ranking and capping at 20. Overflow stays assigned outside today's shortlist. Update configuration and restart when leave roles change. Changes to identity or ownership can change routing.
+
+The synthetic demo uses the service snapshot AS_OF (2026-12-11). Advance it with the daily refresh and restart. A stale snapshot can misstate urgency. No call reservations or automatic scheduling are included.
+
 ## Ingestion safeguards
 
 Duplicate JSON properties and trailing documents return 422 before any write. Incompatible identities sharing one source key are split into distinct review records. Both key lookups return 409 until resolved. Review IDs now include the demographic block and identity. Use golden IDs for review.

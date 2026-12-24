@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -12,6 +14,37 @@ import static org.bluff.Events.*;
 @RestController
 public class MemberController {
     private final Store store;
+    @org.springframework.beans.factory.annotation.Value("${TODAY20_YEAR_END_BOOST:true}")
+    boolean yearEndBoost=true;
+    private record Coverage(String away,String first,String second,LocalDate start,LocalDate end,int firstPercent) {
+        boolean active(LocalDate day) { return !day.isBefore(start) && !day.isAfter(end); }
+        String caller(String goldenId) {
+            long bucket=Long.parseLong(goldenId.substring("SYN-G-".length(),"SYN-G-".length()+8),16)%100;
+            return bucket<firstPercent ? first : second;
+        }
+    }
+    private Map<String,Coverage> coverage=Map.of();
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureCoverage(@org.springframework.beans.factory.annotation.Value("${TODAY20_COVERAGE:}") String config)
+            throws IOException {
+        if(config.isBlank()) { coverage=Map.of(); return; }
+        var tenants=JSON.readTree(config);
+        check(tenants.isObject());
+        var rules=new HashMap<String,Coverage>();
+        tenants.fields().forEachRemaining(entry->{
+            var rule=entry.getValue();
+            String away=filter(rule,"away"),first=filter(rule,"first"),second=filter(rule,"second");
+            int share=rule.path("first_percent").asInt(50);
+            check(!rule.has("first_percent") || rule.get("first_percent").isInt() && share>0 && share<100);
+            check(rule.size()==(rule.has("first_percent")?6:5) && !away.isBlank() && !first.isBlank() && !second.isBlank()
+                && !away.equals(first) && !away.equals(second) && !first.equals(second));
+            LocalDate start=LocalDate.parse(text(rule,"start")),end=LocalDate.parse(text(rule,"end"));
+            check(!end.isBefore(start));
+            rules.put(entry.getKey(),new Coverage(away,first,second,start,end,share));
+        });
+        coverage=Map.copyOf(rules);
+    }
     public MemberController(Store store) { this.store=store; }
 
     @GetMapping("/health")
@@ -107,6 +140,38 @@ public class MemberController {
         for (String k:List.of("first_name","last_name","phone","id")) s.add(p.get(k).asText());
         for (var id:p.get("aliases")) s.add(id.asText());
         return norm(s.toString()).contains(term);
+    }
+
+    static boolean yearEndWindow(LocalDate day) {
+        return ChronoUnit.DAYS.between(day,LocalDate.of(day.getYear(),12,31))<30;
+    }
+
+    private static double todayScore(ObjectNode p,boolean boost) {
+        return p.get("score").asLong() * (boost ? 1.5 : 1.0);
+    }
+
+    @PostMapping(value="/v1/today-20",consumes="application/json")
+    public Object today20(@RequestAttribute String tenant,HttpServletRequest request) throws Exception {
+        var body=body(request);
+        String manager=filter(body,"care_manager");
+        check(!manager.isEmpty() && body.size()==1);
+        var day=store.asOf();
+        boolean boost=yearEndBoost && yearEndWindow(day);
+        var rule=coverage.get(tenant);
+        boolean active=rule!=null && rule.active(day);
+        var panel=new ArrayList<ObjectNode>();
+        for(var p:store.view(tenant).people()){
+            if(!Store.eligible(p) || !p.hasNonNull("care_manager")) continue;
+            String owner=norm(p.get("care_manager").asText());
+            String caller=active && rule.away().equals(owner) ? rule.caller(p.get("id").asText()) : owner;
+            if(manager.equals(caller)) panel.add(p);
+        }
+        var order=Comparator.comparing((ObjectNode p)->p.get("deprioritised").asBoolean())
+            .thenComparingDouble(p->-todayScore(p,boost))
+            .thenComparing(p->p.get("id").asText());
+        var data=panel.stream().sorted(order).limit(20)
+            .map(p->p.deepCopy().put("today_score",todayScore(p,boost))).toList();
+        return Map.of("as_of",day.toString(),"year_end_boost",boost,"total",data.size(),"data",data);
     }
 
     @PostMapping(value="/v1/{mode:search|priority}",consumes="application/json")
