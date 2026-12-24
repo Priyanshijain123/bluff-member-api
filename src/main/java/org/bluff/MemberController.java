@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.time.LocalDate;
+import java.time.Clock;
+import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import org.springframework.http.ResponseEntity;
@@ -16,6 +18,9 @@ public class MemberController {
     private final Store store;
     @org.springframework.beans.factory.annotation.Value("${TODAY20_YEAR_END_BOOST:true}")
     boolean yearEndBoost=true;
+    @org.springframework.beans.factory.annotation.Value("${TODAY20_MULTI_GAP:false}")
+    boolean multiGap;
+    private final Clock clock;
     private record Coverage(String away,String first,String second,LocalDate start,LocalDate end,int firstPercent) {
         boolean active(LocalDate day) { return !day.isBefore(start) && !day.isAfter(end); }
         String caller(String goldenId) {
@@ -45,7 +50,9 @@ public class MemberController {
         });
         coverage=Map.copyOf(rules);
     }
-    public MemberController(Store store) { this.store=store; }
+    @org.springframework.beans.factory.annotation.Autowired
+    public MemberController(Store store) { this(store,Clock.system(ZoneId.of("America/New_York"))); }
+    MemberController(Store store,Clock clock) { this.store=store; this.clock=clock; }
 
     @GetMapping("/health")
     public Object health() { return Map.of("healthy",true); }
@@ -146,8 +153,11 @@ public class MemberController {
         return ChronoUnit.DAYS.between(day,LocalDate.of(day.getYear(),12,31))<30;
     }
 
-    private static double todayScore(ObjectNode p,boolean boost) {
-        return p.get("score").asLong() * (boost ? 1.5 : 1.0);
+    private double todayScore(ObjectNode p,boolean boost) {
+        double base=p.get("score").asLong();
+        if(!boost) return base;
+        int gaps=p.get("open_gaps").size();
+        return 1.5 * (multiGap ? base + (base/gaps)*(gaps-1) : base);
     }
 
     @PostMapping(value="/v1/today-20",consumes="application/json")
@@ -155,12 +165,12 @@ public class MemberController {
         var body=body(request);
         String manager=filter(body,"care_manager");
         check(!manager.isEmpty() && body.size()==1);
-        var day=store.asOf();
+        var day=LocalDate.now(clock);
         boolean boost=yearEndBoost && yearEndWindow(day);
         var rule=coverage.get(tenant);
         boolean active=rule!=null && rule.active(day);
         var panel=new ArrayList<ObjectNode>();
-        for(var p:store.view(tenant).people()){
+        for(var p:store.dailyView(tenant,day).people()){
             if(!Store.eligible(p) || !p.hasNonNull("care_manager")) continue;
             String owner=norm(p.get("care_manager").asText());
             String caller=active && rule.away().equals(owner) ? rule.caller(p.get("id").asText()) : owner;
@@ -171,7 +181,8 @@ public class MemberController {
             .thenComparing(p->p.get("id").asText());
         var data=panel.stream().sorted(order).limit(20)
             .map(p->p.deepCopy().put("today_score",todayScore(p,boost))).toList();
-        return Map.of("as_of",day.toString(),"year_end_boost",boost,"total",data.size(),"data",data);
+        return Map.of("as_of",day.toString(),"year_end_boost",boost,"multi_gap_bonus",boost && multiGap,
+            "total",data.size(),"data",data);
     }
 
     @PostMapping(value="/v1/{mode:search|priority}",consumes="application/json")

@@ -41,6 +41,10 @@ The response includes `as_of`, `year_end_boost`, `total` (returned count) and up
 
 Assume a calendar measure year. With 0–29 days remaining until December 31, multiply every eligible base score by 1.5 without rounding. This changes score magnitude and preserves ordering. Set `TODAY20_YEAR_END_BOOST=false` and restart to restore base scores. The original priority endpoint ignores both settings.
 
+Today's 20 uses the Virginia calendar (America/New_York) at request time. It recomputes the panel on the first request each day and after member changes. This updates appointment windows, staleness and coverage without changing the AS_OF used by priority or ingestion. Keep AS_OF and imports current. A new calendar day cannot supply missing claims or contact updates.
+
+Optional TODAY20_MULTI_GAP=true counts each gap after the first twice before the 1.5x multiplier, only while the year-end boost is active. For example, two gaps scoring 30 become 67.5 and overtake a single gap scoring 33 (49.5). The default is false. The response reports multi_gap_bonus. Disable this option and restart to return to uniform weighting.
+
 Optional tenant-specific leave coverage uses `TODAY20_COVERAGE` JSON. Example for a single synthetic tenant:
 
 ```json

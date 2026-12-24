@@ -14,6 +14,8 @@ import static org.bluff.Events.JSON;
 
 class MemberApiTest {
     static final LocalDate DATE=LocalDate.parse("2026-12-11");
+    static final java.time.ZoneId EASTERN=java.time.ZoneId.of("America/New_York");
+    static final java.time.Clock CLOCK=java.time.Clock.fixed(DATE.atStartOfDay(EASTERN).toInstant(),EASTERN);
     static final String TOKEN="Bearer "+"a".repeat(32);
     Store store;
     ObjectNode row,other;
@@ -200,7 +202,7 @@ class MemberApiTest {
 
     private MockMvc api() throws Exception {
         String keys=JSON.createObjectNode().put("a","a".repeat(32)).put("b","b".repeat(32)).toString();
-        return MockMvcBuilders.standaloneSetup(new MemberController(store)).addFilters(new AccessFilter(keys)).build();
+        return MockMvcBuilders.standaloneSetup(new MemberController(store,CLOCK)).addFilters(new AccessFilter(keys)).build();
     }
 
     @Test void optOutAndDeathSurviveBadSiblingAndReplay() throws Exception {
@@ -689,6 +691,26 @@ class MemberApiTest {
             .content("{\"care_manager\":\"Example A\"}")).andExpect(jsonPath("$.total").value(1));
     }
 
+    @Test void dailyRankingRefreshesWithoutChangingLegacyOrKeepingOldConsent() throws Exception {
+        other.put("phone","2025550199").put("last_contact_at","2026-12-07T00:00:00Z")
+            .withArray("open_gaps").add("COL-E");
+        store.ingest("a",page(row,other),false);
+        var controller=new MemberController(store,java.time.Clock.offset(CLOCK,java.time.Duration.ofDays(1)));
+        var mvc=MockMvcBuilders.standaloneSetup(controller).addFilters(new AccessFilter(
+            JSON.createObjectNode().put("a","a".repeat(32)).toString())).build();
+        var req=post("/v1/today-20").header("Authorization",TOKEN).contentType("application/json")
+            .content("{\"care_manager\":\"Example A\"}");
+        mvc.perform(req).andExpect(jsonPath("$.as_of").value("2026-12-12"))
+            .andExpect(jsonPath("$.data[0].today_score").value(49.5));
+        controller.multiGap=true;
+        mvc.perform(req).andExpect(jsonPath("$.data[0].today_score").value(67.5));
+        assertEquals(30,store.view("a").people().getFirst().get("score").asInt());
+        ((ObjectNode)other.get("contact_prefs")).put("do_not_contact",true);
+        store.ingest("a",page(other),false);
+        mvc.perform(req).andExpect(jsonPath("$.total").value(1))
+            .andExpect(jsonPath("$.data[0].today_score").value(49.5));
+    }
+
     @Test void today20MultipliesOnlyNewScoresInFinal29Days() throws Exception {
         assertFalse(MemberController.yearEndWindow(LocalDate.parse("2026-12-01")));
         assertTrue(MemberController.yearEndWindow(LocalDate.parse("2026-12-02")));
@@ -696,7 +718,7 @@ class MemberApiTest {
         assertFalse(MemberController.yearEndWindow(LocalDate.parse("2027-01-01")));
         other.put("phone","2025550199").put("risk_level","Low").withArray("open_gaps").add("COL-E");
         store.ingest("a",page(row,other),false);
-        var controller=new MemberController(store);
+        var controller=new MemberController(store,CLOCK);
         var mvc=MockMvcBuilders.standaloneSetup(controller)
             .addFilters(new AccessFilter(JSON.createObjectNode().put("a","a".repeat(32)).toString())).build();
         var body="{\"care_manager\":\"Example A\"}";
@@ -713,7 +735,7 @@ class MemberApiTest {
     }
 
     @Test void coverageSplitsEligibleMembersOnceAndSharesTheSameCap() throws Exception {
-        var controller=new MemberController(store);
+        var controller=new MemberController(store,CLOCK);
         var config="""
             {"a":{"away":"Away","first":"One","second":"Two","start":"2026-12-11","end":"2026-12-11"}}
             """;

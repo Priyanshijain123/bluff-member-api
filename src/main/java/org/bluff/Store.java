@@ -13,6 +13,8 @@ final class Store implements AutoCloseable {
     private final MergeAudit audit;
     private final ImportLedger ledger;
     private final Map<String,View> cache = new HashMap<>();
+    private record Daily(LocalDate date,View view) {}
+    private final Map<String,Daily> daily = new HashMap<>();
     record View(List<ObjectNode> people, Map<String,ObjectNode> aliases, int events,
                 Map<Merge.Alias,ObjectNode> scoped, Set<String> ambiguous, Set<Merge.Alias> reused, int futureEvents, int futureOnlyKeys) {}
     private record Input(String source,String payload,boolean wrongNumberHold) {}
@@ -264,7 +266,10 @@ final class Store implements AutoCloseable {
             View next=!claims && (inserted>0 || evidenceChanged || !safety.isEmpty() || Set.of("complete","cutoff_conflict").contains(progress.state()))
                 ? rebuild(tenant,now,false) : null;
             db.commit();
-            if (next!=null) cache.put(tenant,next);
+            if (next!=null) {
+                cache.put(tenant,next);
+                daily.remove(tenant);
+            }
         } catch (SQLException | RuntimeException e) {
             db.rollback();
             throw e;
@@ -289,7 +294,21 @@ final class Store implements AutoCloseable {
         return v;
     }
 
+    synchronized View dailyView(String tenant,LocalDate date) throws SQLException {
+        if(date.equals(today)) return view(tenant);
+        var entry=daily.get(tenant);
+        if(entry==null || !date.equals(entry.date())) {
+            entry=new Daily(date,rebuild(tenant,null,false,date));
+            daily.put(tenant,entry);
+        }
+        return entry.view();
+    }
+
     private View rebuild(String tenant,String recordedAt,boolean baseline) throws SQLException {
+        return rebuild(tenant,recordedAt,baseline,today);
+    }
+
+    private View rebuild(String tenant,String recordedAt,boolean baseline,LocalDate today) throws SQLException {
         var events=new ArrayList<Merge.Event>();
         var staged=new ArrayList<Merge.Event>();
         try (var s=db.prepareStatement("""
