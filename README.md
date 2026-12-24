@@ -43,6 +43,13 @@ GET /health and GET /ready are public. All other calls require Authorization: Be
 | POST /v1/lookup | {"id":"SYN-M-001","source_id":"ehr"} or {"id":"<golden ID>"} |
 | POST /v1/search | {"q":"Example","care_manager":"Example A"} optional substring on winning name, phone digits or alias and optional exact manager |
 | POST /v1/priority | {"care_manager":"Example A"} required, case insensitive. Only callable members with open gaps |
+| POST /v1/today20 | {"care_manager":"Example A"} required, case insensitive. Up to 20 eligible calls for that manager |
+
+### Today's 20
+
+Use the same bearer key and JSON headers as priority. Supply only care_manager. The response includes as_of, boost_active, total (returned count) and data. The new view preserves score and adds today_score. Calls with appointments within 14 days still come last. Within each group, sort by descending today_score then ascending golden ID before taking 20.
+
+The demo uses the existing AS_OF date for both eligibility and ranking. Advance it on restart before the huddle. Assuming December 31 ends the measure year, December 2–31 inclusive doubles the contribution of each open gap after the first. For example, a two-gap score of 24 becomes 36 and overtakes a single-gap score of 30. Set TODAY20_BOOST=false and restart to restore base ranking. Clients can also return to /v1/priority with limit 20. No data migration is required.
 
 Search and priority accept limit (1–100, default 50) and offset (default 0), returning total and data. Lookup and search expose can_contact and reasons. Use priority for phone outreach.
 

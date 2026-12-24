@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
+import java.time.LocalDate;
 import java.util.*;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -12,6 +13,8 @@ import static org.bluff.Events.*;
 @RestController
 public class MemberController {
     private final Store store;
+    @org.springframework.beans.factory.annotation.Value("${TODAY20_BOOST:true}")
+    boolean boostEnabled=true;
     public MemberController(Store store) { this.store=store; }
 
     @GetMapping("/health")
@@ -104,6 +107,35 @@ public class MemberController {
         for (String k:List.of("first_name","last_name","phone","id")) s.add(p.get(k).asText());
         for (var id:p.get("aliases")) s.add(id.asText());
         return norm(s.toString()).contains(term);
+    }
+
+    static boolean yearEnd(LocalDate date) {
+        return date.lengthOfYear()-date.getDayOfYear()<30;
+    }
+
+    private static long todayScore(ObjectNode p,boolean boost) {
+        long base=p.get("score").asLong();
+        int gaps=p.get("open_gaps").size();
+        // One extra unit per additional gap rewards calls that can close several gaps.
+        return boost ? base + (base/gaps)*(gaps-1) : base;
+    }
+
+    @PostMapping(value="/v1/today20",consumes="application/json")
+    public Object today20(@RequestAttribute String tenant,HttpServletRequest request) throws Exception {
+        var b=body(request);
+        String manager=filter(b,"care_manager");
+        check(!manager.isEmpty() && b.size()==1);
+        var date=store.asOf();
+        boolean boost=boostEnabled && yearEnd(date);
+        var order=Comparator.comparing((ObjectNode p) -> p.get("deprioritised").asBoolean())
+            .thenComparingLong(p -> -todayScore(p,boost))
+            .thenComparing(p -> p.get("id").asText());
+        var data=store.view(tenant).people().stream()
+            .filter(Store::eligible)
+            .filter(p -> p.hasNonNull("care_manager") && manager.equals(norm(p.get("care_manager").asText())))
+            .sorted(order).limit(20)
+            .map(p -> p.deepCopy().put("today_score",todayScore(p,boost))).toList();
+        return Map.of("as_of",date.toString(),"boost_active",boost,"total",data.size(),"data",data);
     }
 
     @PostMapping(value="/v1/{mode:search|priority}",consumes="application/json")

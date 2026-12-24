@@ -70,6 +70,59 @@ class MemberApiTest {
         assertTrue(store.view("a").people().stream().noneMatch(Store::eligible));
     }
 
+    @Test void todayWindow() {
+        assertFalse(MemberController.yearEnd(LocalDate.of(2026,12,1)));
+        assertTrue(MemberController.yearEnd(LocalDate.of(2026,12,2)));
+        assertTrue(MemberController.yearEnd(LocalDate.of(2028,12,31)));
+        assertFalse(MemberController.yearEnd(LocalDate.of(2029,1,1)));
+    }
+
+    private String list(MockMvc mvc,String route) throws Exception {
+        return mvc.perform(post("/v1/"+route).header("Authorization",TOKEN).contentType("application/json")
+            .content("{\"care_manager\":\"example a\"}")).andExpect(status().isOk())
+            .andReturn().getResponse().getContentAsString();
+    }
+
+    @Test void todayPromotesMultipleGapsWithoutChangingPriority() throws Exception {
+        other.put("phone","2025550102").put("last_contact_at","2026-12-07T00:00:00Z");
+        other.putArray("open_gaps").add("EED").add("COL-E");
+        store.ingest("a",page(row,other),false);
+        var mvc=api();
+        var before=list(mvc,"priority");
+        assertEquals(30,JSON.readTree(before).at("/data/0/score").asInt());
+        var result=JSON.readTree(list(mvc,"today20"));
+        assertEquals(24,result.at("/data/0/score").asInt());
+        assertEquals(36,result.at("/data/0/today_score").asInt());
+        assertEquals(before,list(mvc,"priority"));
+        var controller=new MemberController(store);
+        controller.boostEnabled=false;
+        var off=MockMvcBuilders.standaloneSetup(controller).addFilters(
+            new AccessFilter(JSON.createObjectNode().put("a","a".repeat(32)).toString())).build();
+        assertEquals(30,JSON.readTree(list(off,"today20")).at("/data/0/today_score").asInt());
+    }
+
+    @Test void todayFiltersBeforeCutoff() throws Exception {
+        var batch=page();
+        for(int i=0;i<25;i++){
+            var r=row.deepCopy().put("member_key","SYN-M-"+(100+i)).put("phone","20255501"+(10+i));
+            if(i<4) r.putNull("last_contact_at");
+            if(i==0) r.put("deceased_date","2026-12-01");
+            if(i==1) r.put("care_manager","Example B");
+            if(i==2) r.put("next_appointment_date","2026-12-25");
+            if(i==3) ((ObjectNode)r.get("contact_prefs")).put("do_not_contact",true);
+            batch.withArray("data").add(r);
+        }
+        store.ingest("a",batch,false);
+        var mvc=api();
+        var result=JSON.readTree(list(mvc,"today20")).get("data");
+        assertEquals(20,result.size());
+        var original=JSON.readTree(list(mvc,"priority")).get("data");
+        for(int i=0;i<20;i++){
+            assertEquals(30,result.get(i).get("today_score").asInt());
+            assertEquals(original.get(i).get("id"),result.get(i).get("id"));
+        }
+    }
+
     @Test void priorityAndAppointmentBoundary() throws Exception {
         other.put("phone","2025550102").put("last_contact_at","2026-11-30T19:00:00-05:00");
         other.putArray("open_gaps").add("EED").add("COL-E");
