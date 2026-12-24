@@ -76,6 +76,12 @@ final class ImportLedger {
                   tenant TEXT, source TEXT, batch TEXT, cutoff TEXT,
                   PRIMARY KEY(tenant,source)) WITHOUT ROWID
                 """);
+            // Upgrade databases where late complete batches were left staged.
+            s.execute("""
+                UPDATE full_evidence SET promoted=1 WHERE promoted=0 AND (tenant,source,batch) IN (
+                  SELECT tenant,source,batch FROM refresh_pages GROUP BY tenant,source,batch
+                  HAVING count(*)=max(total) AND max(dirty)=0)
+                """);
         }
     }
 
@@ -121,7 +127,19 @@ final class ImportLedger {
                 if(rs.next()){
                     int cmp=Instant.parse(p.cutoff()).compareTo(Instant.parse(rs.getString(2)));
                     if(cmp<0) return new Progress(count,"superseded");
-                    if(cmp==0) return new Progress(count,p.batch().equals(rs.getString(1))?"complete":"cutoff_conflict");
+                    if(cmp==0){
+                        try(var q=db.prepareStatement("""
+                            SELECT count(*) FROM (SELECT batch FROM refresh_pages
+                            WHERE tenant=? AND source=? AND cutoff=? GROUP BY batch
+                            HAVING count(*)=max(total) AND max(dirty)=0)
+                            """)){
+                            q.setString(1,tenant);q.setString(2,p.source());q.setString(3,p.cutoff());
+                            try(var n=q.executeQuery()){
+                                n.next();
+                                return new Progress(count,n.getInt(1)>1?"cutoff_conflict":"complete");
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -135,17 +153,32 @@ final class ImportLedger {
     void reconcile(String tenant,List<Merge.Event> events,Map<Merge.Alias,ObjectNode> scoped,LocalDate today)
             throws SQLException {
         var cutoffs=new HashMap<String,Instant>();
-        var present=new HashSet<Merge.Alias>();
+        // Every clean roster at the latest cutoff must confirm the person for that source.
+        record Member(String source,String id) {}
+        var rosters=new HashMap<String,Set<String>>();
+        var confirmed=new HashMap<Member,Set<String>>();
+        var incrementalMembers=new HashSet<Member>();
         try(var s=db.prepareStatement("""
-            SELECT h.source,h.cutoff,p.keys_json FROM refresh_head h
-            JOIN refresh_pages p USING(tenant,source,batch) WHERE h.tenant=?
+            WITH clean AS (
+              SELECT p.tenant,p.source,p.batch,p.cutoff FROM refresh_pages p
+              JOIN refresh_head h USING(tenant,source,cutoff) WHERE p.tenant=?
+              GROUP BY p.tenant,p.source,p.batch,p.cutoff
+              HAVING count(*)=max(p.total) AND max(p.dirty)=0)
+            SELECT source,cutoff,keys_json,batch FROM clean
+            JOIN refresh_pages USING(tenant,source,batch,cutoff)
             """)){
             s.setString(1,tenant);
             try(var rs=s.executeQuery()){
                 while(rs.next()){
                     String source=rs.getString(1);
                     cutoffs.put(source,Instant.parse(rs.getString(2)));
-                    for(var k:JSON.readTree(rs.getString(3))) present.add(new Merge.Alias(source,k.asText()));
+                    String batch=rs.getString(4);
+                    rosters.computeIfAbsent(source,x->new HashSet<>()).add(batch);
+                    for(var k:JSON.readTree(rs.getString(3))){
+                        var person=scoped.get(new Merge.Alias(source,k.asText()));
+                        if(person!=null) confirmed.computeIfAbsent(new Member(source,person.get("id").asText()),
+                            x->new HashSet<>()).add(batch);
+                    }
                 }
             }catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new SQLException("Unreadable manifest",e);}
         }
@@ -163,10 +196,14 @@ final class ImportLedger {
         for(var e:events){
             var cutoff=cutoffs.get(e.source());
             if(cutoff!=null && e.time().isAfter(cutoff) && !day(e.get("event_at")).isAfter(today)
-                && incremental.contains(new Evidence(e.source(),e.digest()))) present.add(e.key());
+                && incremental.contains(new Evidence(e.source(),e.digest())) && scoped.containsKey(e.key()))
+                incrementalMembers.add(new Member(e.source(),scoped.get(e.key()).get("id").asText()));
         }
         for(var entry:scoped.entrySet()){
-            if(!cutoffs.containsKey(entry.getKey().source_id()) || present.contains(entry.getKey())) continue;
+            String source=entry.getKey().source_id();
+            var member=new Member(source,entry.getValue().get("id").asText());
+            if(!cutoffs.containsKey(source) || incrementalMembers.contains(member) ||
+                confirmed.getOrDefault(member,Set.of()).containsAll(rosters.get(source))) continue;
             var p=entry.getValue();
             if(!p.has("missing_from_refresh")){
                 p.put("missing_from_refresh",true).put("can_contact",false);

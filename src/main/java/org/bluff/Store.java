@@ -14,14 +14,14 @@ final class Store implements AutoCloseable {
     private final ImportLedger ledger;
     private final Map<String,View> cache = new HashMap<>();
     record View(List<ObjectNode> people, Map<String,ObjectNode> aliases, int events,
-                Map<Merge.Alias,ObjectNode> scoped, Set<String> ambiguous, int futureEvents, int futureOnlyKeys) {}
+                Map<Merge.Alias,ObjectNode> scoped, Set<String> ambiguous, Set<Merge.Alias> reused, int futureEvents, int futureOnlyKeys) {}
     private record Input(String source,String payload,boolean wrongNumberHold) {}
     record IngestResult(int inserted, int duplicates, int rejected, List<Integer> indexes,
                         List<Integer> safety_review, List<Integer> unlinked_safety,
                         String receipt,String state,int pages_received) {}
 
     // Keep the original payload in the source export, never in logs or error responses.
-    private record Rejection(String source,String digest, boolean safety, String holdKey) {
+    private record Rejection(String source,String digest, boolean safety, String holdKey,String candidate) {
         static Rejection from(String source,JsonNode row, boolean claims) {
             var prefs=row.path("contact_prefs");
             var dnc=prefs.path("do_not_contact");
@@ -32,7 +32,7 @@ final class Store implements AutoCloseable {
                 || (prefs.has("phone") && (!phone.isBoolean() || !phone.asBoolean())));
             String key=row.path("member_key").asText();
             return new Rejection(source,hash(row.toString()),safety,
-                safety && !source.isEmpty() && key.matches("SYN-M-[0-9]+") ? key : null);
+                safety && !source.isEmpty() && key.matches("SYN-M-[0-9]+") ? key : null, safety ? Merge.safetyMatch(row) : null);
         }
     }
 
@@ -41,6 +41,11 @@ final class Store implements AutoCloseable {
         db=DriverManager.getConnection("jdbc:sqlite:"+path);
         try (Statement s=db.createStatement()) {
             s.execute("PRAGMA journal_mode=WAL");
+            s.execute("""
+                CREATE TABLE IF NOT EXISTS safety_candidates(
+                  tenant TEXT,source TEXT,digest TEXT,match_hash TEXT NOT NULL,
+                  PRIMARY KEY(tenant,source,digest)) WITHOUT ROWID
+                """);
             s.execute("PRAGMA busy_timeout=3000");
             s.execute("CREATE TABLE IF NOT EXISTS imports(tenant TEXT PRIMARY KEY,last_ingest TEXT NOT NULL)");
             s.execute("""
@@ -177,6 +182,7 @@ final class Store implements AutoCloseable {
              var evidence=db.prepareStatement("INSERT INTO incremental_evidence VALUES(?,?,?) ON CONFLICT DO NOTHING");
              var hold=db.prepareStatement("INSERT OR IGNORE INTO undated_phone_holds VALUES(?,?,?)");
              var staged=db.prepareStatement("INSERT OR IGNORE INTO full_evidence(tenant,source,digest,batch) VALUES(?,?,?,?)");
+             var candidate=db.prepareStatement("INSERT OR IGNORE INTO safety_candidates VALUES(?,?,?,?)");
              var quarantine=db.prepareStatement("INSERT INTO quarantine(tenant,kind,digest,safety,hold_key,first_seen,source_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING");
              var stamp=db.prepareStatement("INSERT OR REPLACE INTO imports VALUES(?,?)")) {
             try {
@@ -222,7 +228,8 @@ final class Store implements AutoCloseable {
                     staged.executeUpdate();
                 }
             }
-            if(progress.state().equals("complete")){
+            // A clean historical batch supplies events even when it cannot replace the roster.
+            if(Set.of("complete","superseded","cutoff_conflict").contains(progress.state())){
                 try(var promote=db.prepareStatement("UPDATE full_evidence SET promoted=1 WHERE tenant=? AND source=? AND batch=? AND promoted=0")){
                     promote.setString(1,tenant);
                     promote.setString(2,manifest.source());
@@ -239,6 +246,13 @@ final class Store implements AutoCloseable {
                 quarantine.setString(6,now);
                 quarantine.setString(7,bad.source());
                 quarantine.executeUpdate();
+                if(bad.candidate()!=null){
+                    candidate.setString(1,tenant);
+                    candidate.setString(2,bad.source());
+                    candidate.setString(3,bad.digest());
+                    candidate.setString(4,bad.candidate());
+                    candidate.executeUpdate();
+                }
             }
             if (!values.isEmpty()) {
                 stamp.setString(1,tenant);
@@ -247,7 +261,7 @@ final class Store implements AutoCloseable {
             }
             ledger.log(tenant,receipt,started,claims,manifest,data.size(),inserted,values.size()-inserted,
                 conflict?data.size():invalid.size(),progress);
-            View next=!claims && (inserted>0 || evidenceChanged || !safety.isEmpty() || progress.state().equals("complete"))
+            View next=!claims && (inserted>0 || evidenceChanged || !safety.isEmpty() || Set.of("complete","cutoff_conflict").contains(progress.state()))
                 ? rebuild(tenant,now,false) : null;
             db.commit();
             if (next!=null) cache.put(tenant,next);
@@ -302,11 +316,19 @@ final class Store implements AutoCloseable {
         var aliases=new HashMap<String,ObjectNode>();
         var scoped=new HashMap<Merge.Alias,ObjectNode>();
         var ambiguous=new HashSet<String>();
+        var reused=new HashSet<Merge.Alias>();
+        var candidates=new HashSet<String>();
+        try(var query=db.prepareStatement("SELECT match_hash FROM safety_candidates WHERE tenant=?")){
+            query.setString(1,tenant);
+            try(var rs=query.executeQuery()){while(rs.next()) candidates.add(rs.getString(1));}
+        }
         for (var p:people) {
             aliases.put(p.get("id").asText(),p);
+            if(!candidates.isEmpty() && candidates.contains(Merge.safetyMatch(p))) safetyReview(p);
             for (var ref:p.get("source_aliases")) {
                 String key=ref.get("member_key").asText();
-                scoped.put(new Merge.Alias(ref.get("source_id").asText(),key),p);
+                var sourceKey=new Merge.Alias(ref.get("source_id").asText(),key);
+                if(scoped.putIfAbsent(sourceKey,p)!=null) reused.add(sourceKey);
                 var previous=aliases.putIfAbsent(key,p);
                 if (previous!=null && previous!=p) ambiguous.add(key);
             }
@@ -320,24 +342,28 @@ final class Store implements AutoCloseable {
             if(!scoped.containsKey(e.key()) && aliases.containsKey(raw)) ambiguous.add(raw);
         }
         ambiguous.forEach(aliases::remove);
+        reused.forEach(scoped::remove);
         // Check all source aliases, including keys that first appeared in a rejected row.
         try (var s=db.prepareStatement("SELECT DISTINCT source_id,hold_key FROM quarantine WHERE tenant=? AND hold_key IS NOT NULL")) {
             s.setString(1,tenant);
             try (var rs=s.executeQuery()) {
                 while (rs.next()) {
                     var person=scoped.get(new Merge.Alias(rs.getString(1),rs.getString(2)));
-                    if (person!=null && !person.has("safety_review")) {
-                        person.put("safety_review",true).put("can_contact",false);
-                        person.withArray("reasons").add("safety_review");
-                    }
+                    if(person!=null) safetyReview(person);
                 }
             }
         }
         ledger.reconcile(tenant,events,scoped,today);
-        var view=new View(people,Map.copyOf(aliases),events.size()+staged.size(),Map.copyOf(scoped),Set.copyOf(ambiguous),
+        var view=new View(people,Map.copyOf(aliases),events.size()+staged.size(),Map.copyOf(scoped),Set.copyOf(ambiguous),Set.copyOf(reused),
             projection.futureEvents(),projection.futureOnly().size());
         if (recordedAt!=null) audit.record(tenant,projection,today,recordedAt,baseline);
         return view;
+    }
+
+    private static void safetyReview(ObjectNode person) {
+        if(person.has("safety_review")) return;
+        person.put("safety_review",true).put("can_contact",false);
+        person.withArray("reasons").add("safety_review");
     }
 
     synchronized ObjectNode status(String tenant) throws Exception {
@@ -345,7 +371,7 @@ final class Store implements AutoCloseable {
         var out=JSON.createObjectNode().put("as_of",today.toString()).put("member_events",v.events())
             .put("future_events",v.futureEvents()).put("future_only_keys",v.futureOnlyKeys())
             .put("missing_from_refresh",v.people().stream().filter(p->p.has("missing_from_refresh")).count())
-            .put("source_keys",v.scoped().size()).put("golden",v.people().size())
+            .put("source_keys",v.scoped().size()+v.reused().size()).put("golden",v.people().size())
             .put("care_manager_conflicts",v.people().stream().filter(p -> p.get("care_manager_conflict").asBoolean()).count())
             .put("suppressed",v.people().stream().filter(p -> !p.get("can_contact").asBoolean()).count())
             .put("actionable",v.people().stream().filter(Store::eligible).count());

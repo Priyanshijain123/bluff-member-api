@@ -30,6 +30,21 @@ final class Merge {
                       Map<String,ObjectNode> decisions) {}
     private record Match(Block block, Identity identity) {}
 
+    private record ReviewGroup(Alias alias, Block block, Identity identity) {}
+
+    // A rejected row may restrict a candidate, but never establish an alias or supply fields.
+    static String safetyMatch(JsonNode row) {
+        try {
+            String raw=text(row,"phone").trim();
+            String digits=raw.replaceAll("\\D","").replaceFirst("^1(?=\\d{10}$)","");
+            if(!raw.matches("\\+?[0-9(). -]+") || !usablePhone(digits) || !row.path("birth_year").isInt()) return null;
+            String name=norm(text(row,"first_name"));
+            var block=new Block(norm(text(row,"last_name")),row.get("birth_year").asInt(),digits);
+            var identity=new Identity(NAMES.getOrDefault(name,name),text(row,"sex"));
+            return hash(JSON.valueToTree(new Match(block,identity)).toString());
+        } catch(IllegalArgumentException ex) { return null; }
+    }
+
     static Projection project(String tenant, List<Event> history, LocalDate today,List<Event> staged) {
         // Future events may impose safety holds, but cannot establish identity or supply clinical fields.
         var partition=history.stream().collect(Collectors.partitioningBy(e -> day(e.get("event_at")).isAfter(today)));
@@ -62,7 +77,7 @@ final class Merge {
         // Preserve distinct source identities when a household match is ambiguous.
         Map<Object,List<Event>> groups = new HashMap<>();
         for (Event e : events) {
-            Object group = conflicts.contains(e.key()) ? e.key() : e.block();
+            Object group = conflicts.contains(e.key()) ? new ReviewGroup(e.key(),e.block(),e.identity()) : e.block();
             groups.computeIfAbsent(group,k -> new ArrayList<>()).add(e);
         }
         var result = new ArrayList<ObjectNode>();
@@ -75,9 +90,9 @@ final class Merge {
                 var match=new Match(block,rows.getFirst().identity());
                 holds.addAll(holdsByMatch.getOrDefault(match,List.of()));
             }
-            var person=golden(tenant,rows,today,key instanceof Alias,holds);
+            var person=golden(tenant,rows,today,key instanceof ReviewGroup,holds);
             result.add(person);
-            decisions.put(person.get("id").asText(),MergeAudit.explain(person,rows,holds,key instanceof Alias));
+            decisions.put(person.get("id").asText(),MergeAudit.explain(person,rows,holds,key instanceof ReviewGroup));
         });
         result.sort(Comparator.comparing((ObjectNode p) -> p.get("deprioritised").asBoolean())
             .thenComparingLong(p -> -p.get("score").asLong()).thenComparing(p -> p.get("id").asText()));
@@ -125,7 +140,7 @@ final class Merge {
         p.remove("undated_wrong_number");
         p.remove("phone_verified_at");
         // A newly linked alias must not rename an otherwise unchanged identity.
-        var identity=review ? List.of(tenant,"review",winner.key())
+        var identity=review ? List.of(tenant,"review",winner.key(),winner.block(),winner.identity())
                             : List.of(tenant,"matched",winner.block(),winner.identity());
         String id="SYN-G-"+hash(JSON.valueToTree(identity).toString());
         p.put("id",id).put("source_id",winner.source()).put("deceased_date",death).put("can_contact",reasons.isEmpty());

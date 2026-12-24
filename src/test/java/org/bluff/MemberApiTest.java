@@ -313,7 +313,7 @@ class MemberApiTest {
     @Test void rejectedSafetyAndClaimFingerprintsAreSourceScoped(@TempDir Path dir) throws Exception {
         String file=dir.resolve("scoped.sqlite").toString();
         var ehr=row.deepCopy().put("last_name","Other").put("phone","2025550199");
-        var invalid=row.deepCopy().put("deceased_date","invalid");
+        var invalid=ehr.deepCopy().put("deceased_date","invalid");
         var claim=JSON.createObjectNode().put("member_key","SYN-M-001").put("code","AWV")
             .put("service_date","2026-11-01").put("received_date","2026-11-02");
         try(var s=new Store(file,DATE)) {
@@ -634,15 +634,19 @@ class MemberApiTest {
         assertEquals(1,store.status("valid").get("actionable").asInt());
     }
 
-    @Test void snapshotInstantAndCompetingRefreshDoNotRewriteAcceptedWinner()throws Exception {
+    @Test void snapshotInstantAndCompetingManagersRequireReview()throws Exception {
         var first=full("original",1,1,row).put("snapshot_at","2026-12-11T10:00:00-05:00");
         store.ingest("a",first,false);
         var second=full("competing",1,1,other.put("care_manager","Other")).put("snapshot_at","2026-12-11T15:00:00Z");
         assertEquals("cutoff_conflict",store.ingest("a",second,false).state());
         var p=store.view("a").people().getFirst();
         assertEquals("2026-12-11T15:00:00.000Z",p.get("event_at").asText());
-        assertEquals("Example A",p.get("care_manager").asText());
-        assertFalse(p.get("care_manager_conflict").asBoolean());
+        assertTrue(p.get("care_manager").isNull());
+        assertTrue(p.get("care_manager_conflict").asBoolean());
+        assertFalse(Store.eligible(p));
+        store.ingest("b",second,false);
+        store.ingest("b",first,false);
+        assertEquals(p.deepCopy().without("id"),store.view("b").people().getFirst().deepCopy().without("id"));
     }
 
     @Test void pendingAliasCannotLeakIntoLookupOrBypassConsent()throws Exception {
@@ -683,5 +687,85 @@ class MemberApiTest {
             .content("{}")).andExpect(status().is(422));
         mvc.perform(post("/v1/priority").header("Authorization",TOKEN).contentType("application/json")
             .content("{\"care_manager\":\"Example A\"}")).andExpect(jsonPath("$.total").value(1));
+    }
+
+    @Test void duplicateConsentOrTrailingDocumentRejectsWholeRequest() throws Exception {
+        var body=page(row).toString();
+        var mvc=api();
+        for(String input:java.util.List.of(body+" {}",body.replace("\"do_not_contact\":false",
+                "\"do_not_contact\":true,\"do_not_contact\":false"))){
+            mvc.perform(post("/v1/ingest/members").header("Authorization",TOKEN)
+                .contentType("application/json").content(input)).andExpect(status().is(422));
+        }
+        assertEquals(0,store.view("a").events());
+    }
+
+    @Test void reusedKeyCannotMixClinicalHistoriesOrResolveBySource() throws Exception {
+        var different=row.deepCopy().put("last_name","Different").put("phone","2025550199");
+        different.putArray("open_gaps").add("COL-E");
+        row.put("deceased_date","2026-12-01");
+        store.ingest("a",page(row,different),false);
+        var v=store.view("a");
+        assertEquals(2,v.people().size());
+        assertTrue(v.people().stream().noneMatch(Store::eligible));
+        assertTrue(v.scoped().isEmpty());
+        for(var person:v.people()){
+            assertEquals(person.get("last_name").asText().equals("Example"),person.hasNonNull("deceased_date"));
+            assertSame(person,v.aliases().get(person.get("id").asText()));
+        }
+        for(String src:java.util.List.of("",",\"source_id\":\"veridian\""))
+            api().perform(post("/v1/lookup").header("Authorization",TOKEN).contentType("application/json")
+                .content("{\"id\":\"SYN-M-001\""+src+"}")).andExpect(status().isConflict());
+    }
+
+    @Test void rejectedNewAliasRestrictsCandidateAcrossRestartWithoutLinking(@TempDir Path dir)throws Exception {
+        String file=dir.resolve("holds.sqlite").toString();
+        try(var s=new Store(file,DATE)){
+            s.ingest("a",full("first",1,1,row),false);
+            ((ObjectNode)other.get("contact_prefs")).put("do_not_contact",true);
+            assertThrows(ImportLedger.Conflict.class,()->s.ingest("a",full("first",1,1,other),false));
+            s.ingest("b",page(other.deepCopy().put("risk_level","bad").put("source_id","ehr")),false);
+            s.ingest("b",page(row),false);
+            s.ingest("c",page(row),false);
+            s.ingest("d",page(row),false);
+            s.ingest("d",page(row.deepCopy().put("member_key","SYN-M-009")
+                .put("deceased_date","2026-12-01").put("risk_level","bad")),false);
+        }
+        try(var s=new Store(file,DATE)){
+            for(String t:java.util.List.of("a","b","d")){
+                var p=s.view(t).people().getFirst();
+                assertFalse(Store.eligible(p));
+                assertTrue(p.path("safety_review").asBoolean());
+                assertEquals(1,p.get("aliases").size());
+            }
+            assertTrue(Store.eligible(s.view("c").people().getFirst()));
+        }
+    }
+
+    @Test void historicalRefreshAndReplacementKeyConvergeInEitherOrder()throws Exception {
+        row.put("next_appointment_date","2026-12-15");
+        ((ObjectNode)row.get("contact_prefs")).put("phone",false);
+        var old=full("old",1,1,row).put("snapshot_date","2026-12-10");
+        var latest=full("new",1,1,other);
+        store.ingest("a",old,false);
+        store.ingest("a",latest,false);
+        store.ingest("b",latest,false);
+        assertEquals("superseded",store.ingest("b",old,false).state());
+        var p=store.view("a").people().getFirst();
+        assertTrue(Store.eligible(p));
+        assertTrue(p.get("deprioritised").asBoolean());
+        assertEquals(p.deepCopy().without("id"),store.view("b").people().getFirst().deepCopy().without("id"));
+        assertEquals(0,store.ingest("b",old,false).inserted());
+    }
+
+    @Test void competingRostersRequireAgreementUntilLaterCutoff()throws Exception {
+        var first=full("first",1,1,row).put("snapshot_date","2026-12-10");
+        var second=full("second",1,1,other.put("phone","2025550198")).put("snapshot_date","2026-12-10");
+        store.ingest("a",first,false);
+        store.ingest("a",second,false);
+        assertEquals(2,store.status("a").get("missing_from_refresh").asInt());
+        assertEquals("cutoff_conflict",store.ingest("a",first,false).state());
+        store.ingest("a",full("later",1,1,row,other),false);
+        assertEquals(2,store.status("a").get("actionable").asInt());
     }
 }

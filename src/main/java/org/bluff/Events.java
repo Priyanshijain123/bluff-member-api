@@ -10,7 +10,9 @@ import java.time.format.DateTimeFormatterBuilder;
 import java.util.*;
 
 final class Events {
-    static final ObjectMapper JSON = new ObjectMapper();
+    static final ObjectMapper JSON = new ObjectMapper()
+        .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+        .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     static final Map<String,Integer> RISK = Map.of("Low",1,"Moderate",2,"High",3,"Very High",4);
     private static final Set<String> MEASURES = Set.of("COL-E","BCS-E","EED");
 
@@ -53,7 +55,7 @@ final class Events {
         return outcome!=null && "wrong_number".equals(norm(outcome).replaceAll("[ -]+","_"));
     }
 
-    private static String text(JsonNode r, String field) {
+    static String text(JsonNode r, String field) {
         JsonNode x = r.path(field);
         check(x.isTextual() && !x.asText().isBlank() && x.asText().length() <= 150);
         return x.asText();

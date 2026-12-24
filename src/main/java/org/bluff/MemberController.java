@@ -74,6 +74,9 @@ public class MemberController {
         String id=b.path("id").asText();
         String source=source(b,null);
         var view=store.view(tenant);
+        if (source!=null && view.reused().contains(new Merge.Alias(source,id)) ||
+            source==null && view.reused().stream().anyMatch(a -> a.member_key().equals(id)))
+            return ResponseEntity.status(409).body(Map.of("error","identity_review_required"));
         if (source==null && view.ambiguous().contains(id))
             return ResponseEntity.status(409).body(Map.of("error","source_id_required"));
         var p=source==null ? view.aliases().get(id) : view.scoped().get(new Merge.Alias(source,id));
